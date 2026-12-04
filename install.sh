@@ -7,7 +7,7 @@
 #   wget -N https://raw.githubusercontent.com/1432433gg/mihomo-next/main/install.sh && chmod +x install.sh && ./install.sh
 #
 
-SCRIPT_VERSION="1.1.1"
+SCRIPT_VERSION="1.1.2"
 
 # ─── 路径 ───
 STATE_DIR=/etc/mihomo-next
@@ -1141,6 +1141,118 @@ restore_compose_service() {
   fi
 }
 
+webview_supports_workspace() {
+  [[ $1 =~ ^([0-9]{1,8})\.([0-9]{1,8})\.[0-9]+$ ]] &&
+    (( 10#${BASH_REMATCH[1]} > 1 || (10#${BASH_REMATCH[1]} == 1 && 10#${BASH_REMATCH[2]} >= 1) ))
+}
+
+ensure_webview_workspace_token() (
+  local file=$STATE_DIR/webview-verification.env token temporary
+  if [[ -e $file || -L $file ]]; then
+    [[ -f $file && ! -L $file ]] || return 1
+    LC_ALL=C grep -Eq '^WEBVIEW_INTERACTIVE_TOKEN=[0-9a-f]{64}$' "$file" &&
+      [[ $(wc -l <"$file") == 1 ]] && chmod 600 "$file" || return 1
+    echo existing
+    return
+  fi
+  token=$(openssl rand -hex 32) || return 1
+  [[ $token =~ ^[0-9a-f]{64}$ ]] || return 1
+  temporary=$(mktemp "$STATE_DIR/.webview-token.XXXXXX") || return 1
+  trap 'rm -f -- "$temporary"' EXIT
+  printf 'WEBVIEW_INTERACTIVE_TOKEN=%s\n' "$token" >"$temporary" &&
+    mv -fT "$temporary" "$file" || return 1
+  echo created
+)
+
+# Append the shared file last so Reader settings and unrelated env files are kept.
+stage_webview_workspace_env() (
+  local compose_path=$1 temporary
+  temporary=$(mktemp "$STATE_DIR/.webview-workspace.XXXXXX") || return 1
+  trap 'rm -f -- "$temporary"' EXIT
+  awk '
+    function finish_env() {
+      if (in_env && !attached) print env_indent "- webview-verification.env"
+      in_env = 0
+    }
+    function finish_service() {
+      finish_env()
+      if (selected && !has_env) {
+        print "    env_file:"
+        print "      - webview-verification.env"
+      }
+      selected = has_env = attached = 0
+    }
+    /^[^[:space:]#]/ {
+      finish_service()
+      services = ($0 ~ /^services:[[:space:]]*(#.*)?$/)
+    }
+    services && /^  [^[:space:]#]/ {
+      finish_service()
+      selected = ($0 ~ /^  (reader|webview):[[:space:]]*(#.*)?$/)
+      if (selected) count++
+    }
+    selected && /^    [^[:space:]#-]/ { finish_env() }
+    selected && /^    env_file:/ {
+      has_env = 1
+      value = $0
+      sub(/^    env_file:[[:space:]]*/, "", value)
+      if (value == "" || value ~ /^#/) {
+        in_env = 1
+        env_indent = "      "
+      } else if (value ~ /^\[/) {
+        if (!match(value, /\][[:space:]]*(#.*)?$/)) { invalid = 1; exit }
+        if (value !~ /(^|[[:space:],\[\047"])webview-verification\.env([[:space:],\]\047"]|$)/) {
+          before_close = substr(value, 1, RSTART - 1)
+          separator = (before_close ~ /(\[|,)[[:space:]]*$/ ? "" : ", ")
+          print "    env_file: " before_close separator "webview-verification.env" substr(value, RSTART)
+          next
+        }
+      } else {
+        if (value ~ /^[&*!>{|]/) { invalid = 1; exit }
+        print "    env_file:"
+        print "      - " value
+        if (value !~ /^["\047]?webview-verification\.env["\047]?[[:space:]]*(#.*)?$/)
+          print "      - webview-verification.env"
+        next
+      }
+    }
+    in_env && /^    +- [^[:space:]]/ {
+      item = $0
+      match($0, /^ +/)
+      env_indent = substr($0, 1, RLENGTH)
+      sub(/^ *- +/, "", item)
+      if (item ~ /^["\047]?webview-verification\.env["\047]?[[:space:]]*(#.*)?$/) attached = 1
+    }
+    { print }
+    END { if (invalid || count != 2) exit 1; finish_service() }
+  ' "$compose_path" >"$temporary" || return 1
+  if cmp -s "$compose_path" "$temporary"; then
+    echo unchanged
+  else
+    chmod --reference="$compose_path" "$temporary" &&
+      mv -fT "$temporary" "$compose_path" || return 1
+    echo changed
+  fi
+)
+
+# Compose environment entries can override env_file. Compare without printing
+# the rendered configuration or putting the secret in a command argument.
+webview_workspace_env_matches() (
+  set -o pipefail
+  compose_file "$1" config 2>/dev/null | awk '
+    NR == FNR { sub(/^[^=]+=/, ""); token = $0; next }
+    /^[^[:space:]#]/ { services = ($0 ~ /^services:[[:space:]]*$/); service = ""; environment = 0 }
+    services && /^  [^[:space:]#]/ { service = $1; sub(/:$/, "", service); environment = 0 }
+    services && /^    [^[:space:]#-]/ { environment = ($1 == "environment:") }
+    environment && /^      WEBVIEW_INTERACTIVE_TOKEN:[[:space:]]/ {
+      value = $2
+      gsub(/["\047]/, "", value)
+      matches[service] = (value == token)
+    }
+    END { exit !(matches["reader"] && matches["webview"]) }
+  ' "$STATE_DIR/webview-verification.env" -
+)
+
 # Stage next to the live file so Compose resolves the same relative paths.
 deploy_reader() (
   local target=$1 completion=${2:-} reader_ref image_id next previous=""
@@ -1836,6 +1948,7 @@ update_webview() (
   local new_service=0 network_model network
   local next="" previous="" version_file="" profile="" TEMPLATE_TMP=""
   local out failure="" latest=0 restored=1
+  local workspace_token="" workspace_config reconfigure_reader=0
 
   load_info || return 1
   require_reality || return 1
@@ -1893,6 +2006,7 @@ update_webview() (
   trap '
     [[ -z $TEMPLATE_TMP ]] || rm -rf -- "$TEMPLATE_TMP"
     rm -f -- "${next:-}" "${version_file:-}" "${profile:-}" "${previous:-}"
+    if [[ $workspace_token == created ]]; then rm -f -- "$STATE_DIR/webview-verification.env"; fi
   ' EXIT
   next=$(mktemp "$STATE_DIR/.webview-compose.XXXXXX") || return 1
   previous=$(mktemp "$STATE_DIR/.webview-previous.XXXXXX") || return 1
@@ -1922,6 +2036,10 @@ update_webview() (
   fi
   cp -p "$COMPOSE_FILE" "$previous" && chmod --reference="$COMPOSE_FILE" "$next" &&
     printf '%s\n' "$target" >"$version_file" || return 1
+  if webview_supports_workspace "$target" && ! workspace_token=$(ensure_webview_workspace_token); then
+    print_error "无法生成或读取 WebView 工作区验证密钥"
+    return 1
+  fi
   if [[ $first == 1 ]]; then
     network_model=$(webview_attachment_network "$next") || network_model=""
     if [[ $new_service == 1 && $network_model == reader\ * ]]; then
@@ -1944,6 +2062,28 @@ update_webview() (
     return 1
   fi
 
+  if [[ -n $workspace_token ]]; then
+    if ! workspace_config=$(stage_webview_workspace_env "$next"); then
+      print_error "无法配置 WebView 工作区验证，请检查验证密钥文件和 Compose 配置"
+      return 1
+    fi
+    if ! webview_workspace_env_matches "$next"; then
+      print_error "Reader 和 WebView 未读取同一份验证密钥，请检查 Compose 中是否有覆盖 WEBVIEW_INTERACTIVE_TOKEN 的设置"
+      return 1
+    fi
+    if [[ $workspace_config == changed || $workspace_token == created ]]; then
+      reconfigure_reader=1
+      if [[ $first == 0 ]] && docker inspect reader-next >/dev/null 2>&1; then
+        if ! reader_owned ||
+           ! details=$(docker inspect -f '{{.Config.Image}} {{.Image}} {{.State.Running}}' reader-next); then
+          print_error "无法确认 Reader 容器归属，无法同步验证配置"
+          return 1
+        fi
+        read -r reader_ref reader_id reader_running <<<"$details"
+      fi
+    fi
+  fi
+
   print_info "下载 WebView 镜像 $ref"
   if ! docker pull "$ref"; then
     print_error "WebView 镜像拉取失败：$ref"
@@ -1954,7 +2094,8 @@ update_webview() (
     print_error "无法读取 WebView 镜像：$ref"
     return 1
   fi
-  if [[ $ref == "$old_ref" && $image_id == "$old_id" ]] && reader_service_ready webview "$ref" "$image_id"; then
+  if [[ $reconfigure_reader == 0 && $ref == "$old_ref" && $image_id == "$old_id" ]] &&
+     reader_service_ready webview "$ref" "$image_id"; then
     if ! mv -fT "$version_file" "$STATE_DIR/webview-version"; then
       print_error "保存 WebView 版本失败"
       return 1
@@ -1977,14 +2118,17 @@ update_webview() (
     failure="WebView 启动失败"
   elif ! reader_service_ready webview "$ref" "$image_id"; then
     failure="WebView $target 未通过健康检查"
-  elif [[ $first == 1 ]]; then
+  elif [[ $first == 1 || ( $reconfigure_reader == 1 && -n ${reader_id:-} ) ]]; then
     # Reuse the actual installed Reader image even if its tag moved.
     if [[ $(docker image inspect -f '{{.Id}}' "$reader_ref" 2>/dev/null) != "$reader_id" ]] &&
        ! docker image tag "$reader_id" "$reader_ref"; then
       failure="无法保留当前 Reader 镜像"
     else
       reader_attempted=1
-      if ! compose up -d --no-deps reader || ! reader_service_ready reader "$reader_ref" "$reader_id"; then
+      if [[ $first == 0 && $reader_running == false ]]; then
+        restore_compose_service reader "$reader_ref" "$reader_id" "$reader_running" ||
+          failure="Reader 验证配置无法同步"
+      elif ! compose up -d --no-deps reader || ! reader_service_ready reader "$reader_ref" "$reader_id"; then
         failure="Reader 连接 WebView 后未能启动"
       fi
     fi
@@ -2002,13 +2146,13 @@ update_webview() (
       print_error "无法恢复 Compose 文件，原配置保存在 $previous"
       previous=""
       profile=""
+      workspace_token=""
       return 1
     fi
-    if [[ $first == 1 ]]; then
-      if [[ $reader_attempted == 1 ]] && ! restore_compose_service reader "$reader_ref" "$reader_id" "$reader_running"; then
-        restored=0
-      fi
-    elif ! restore_compose_service webview "$old_ref" "$old_id" "$old_running"; then
+    if [[ $reader_attempted == 1 ]] && ! restore_compose_service reader "$reader_ref" "$reader_id" "$reader_running"; then
+      restored=0
+    fi
+    if [[ $first == 0 ]] && ! restore_compose_service webview "$old_ref" "$old_id" "$old_running"; then
       restored=0
     fi
     if [[ $restored == 1 ]]; then
@@ -2019,6 +2163,7 @@ update_webview() (
     return 1
   fi
   profile=""
+  workspace_token=""
   if [[ $first == 1 ]]; then
     print_ok "WebView $target 已安装"
   else

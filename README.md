@@ -46,6 +46,14 @@ wget -N https://raw.githubusercontent.com/1432433gg/mihomo-next/main/install.sh 
 0.  退出
 ```
 
+Reader 管理（8）
+
+```
+1. 更新 / 指定版本 Reader
+2. 安装 / 更新 / 指定版本 WebView
+0. 返回主菜单
+```
+
 ## 组成
 
 | 组件 | 说明 |
@@ -60,6 +68,8 @@ wget -N https://raw.githubusercontent.com/1432433gg/mihomo-next/main/install.sh 
 Mihomo、Caddy 和 Reader 默认关闭服务日志输出。
 
 ## Reader
+
+Reader Next 1.2.4 与 WebView Next 1.1.0 起支持书源工作区的「验证调试」。通过「8. Reader 管理」→「2. 安装 / 更新 / 指定版本 WebView」安装或更新受支持的 WebView 后，脚本自动为两个容器设置同一份验证密钥。已有 WebView 可在此菜单重选当前版本补齐配置。重装 Reader 或更新 WebView 时会继续使用已保存的密钥。WebView 通过 Compose 私有网络访问。
 
 - 安装完成后打开 `https://你的域名`（端口不是 443 时要带上端口），点「注册」创建账号
 - 第一个注册的账号就是管理员
@@ -99,4 +109,5 @@ Reader 的更多用法和设置见 [reader-next](https://github.com/1432433gg/re
 | `/etc/mihomo-next/info.conf` | 安装方式、域名、端口、UUID、密钥、Shadowsocks 密码 |
 | `/etc/mihomo-next/docker-compose.yaml` | Reader 的 Docker 配置 |
 | `/etc/mihomo-next/reader.env` | Reader 设置 |
+| `/etc/mihomo-next/webview-verification.env` | Reader 和 WebView 共用的工作区验证密钥，仅 root 可读写 |
 | `/etc/mihomo-next/webview-version` | WebView 安装或更新成功后记录的版本号 |
