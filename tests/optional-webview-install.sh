@@ -137,6 +137,7 @@ mock_compose() {
   if [[ $1 == version ]]; then return 0; fi
   [[ $1 == -p && $2 == reader-next && $3 == -f ]] || return 1
   local file=$4 service ref id old_running health running generation=0 cli_path=$4
+  local token_env=$STATE_DIR/webview-verification.env
   shift 4
   service=${!#}
   case "$1" in
@@ -145,7 +146,18 @@ mock_compose() {
         if command -v cygpath >/dev/null; then cli_path=$(cygpath -aw "$file"); fi
         "$validator" -p reader-next -f "$cli_path" "$@" 2>>"$calls"
       elif [[ $# == 1 ]]; then
-        cat "$file"
+        if [[ -f $token_env ]] && has webview-verification.env "$file"; then
+          sed -n -E '/^services:|^  (reader|webview):/p' "$file" | awk '
+            NR == FNR { sub(/^[^=]+=/, ""); token = $0; next }
+            { print }
+            /^  (reader|webview):/ {
+              print "    environment:"
+              print "      WEBVIEW_INTERACTIVE_TOKEN: " token
+            }
+          ' "$token_env" -
+        else
+          cat "$file"
+        fi
       else
         has '  reader:' "$file"
       fi
@@ -312,6 +324,70 @@ for entry in plugin standalone; do
   expect has "$WEBVIEW_IMAGE:1.1.0" "$STATE_DIR/webview.container"
   [[ $(grep -c '^  webview:' "$COMPOSE_FILE") == 1 ]] || fail 'duplicated the configured service'
   printf 'PASS %s AC-03 first install with Enter and explicit tags, private wiring, independent update and status\n' "$entry"
+
+  reset workspace-verification
+  install_reader latest
+  token_file=$STATE_DIR/webview-verification.env
+  reject test -e "$token_file"
+  install_webview
+  reject test -e "$token_file"
+  snapshot
+  echo startup >"$STATE_DIR/fail-reader"
+  run_fail $'8\n2\n1.1.0'
+  config_unchanged
+  expect has "$WEBVIEW_IMAGE:1.0.0" "$STATE_DIR/webview.container"
+  reject test -e "$token_file"
+  run_ok $'8\n2\n1.1.0'
+  expect grep -Eq '^WEBVIEW_INTERACTIVE_TOKEN=[0-9a-f]{64}$' "$token_file"
+  [[ $(stat -c %a "$token_file") == 600 ]] || fail 'workspace token permissions'
+  for service in reader webview; do
+    resolved_service "$service" "$COMPOSE_FILE" >"$STATE_DIR/$service.source"
+    expect has 'webview-verification.env' "$STATE_DIR/$service.source"
+  done
+  expect has 'reader.env' "$STATE_DIR/reader.source"
+  reject grep -qFf "$token_file" "$COMPOSE_FILE" "$STATE_DIR/menu.log" "$calls"
+  if [[ -n $validator ]]; then
+    compose config | awk '
+      NR == FNR { sub(/^[^=]+=/, ""); token = $0; next }
+      /^  [^[:space:]]+:/ { service = $1; sub(/:$/, "", service) }
+      /^      WEBVIEW_INTERACTIVE_TOKEN:/ && $2 == token { valid[service] = 1 }
+      END { exit !(valid["reader"] && valid["webview"]) }
+    ' "$token_file" - || fail 'both services must resolve the shared workspace token'
+  fi
+  cp "$token_file" "$STATE_DIR/saved-token"
+  clear_calls
+  snapshot
+  run_ok $'8\n2\n1.1.0'
+  config_unchanged
+  reject grep -q '^compose up ' "$calls"
+  run_ok 1
+  expect cmp -s "$token_file" "$STATE_DIR/saved-token"
+  [[ $(grep -c 'webview-verification.env' "$COMPOSE_FILE") == 2 ]] || fail 'unexpected verification env references'
+  data_intact
+  printf 'PASS %s workspace token migration, rollback, same-version update and Reader reinstall\n' "$entry"
+
+  reset workspace-fresh
+  install_reader latest
+  sed -i '/^    env_file:$/,+1c\    env_file: [reader.env]' "$COMPOSE_FILE"
+  run_ok $'8\n2\n1.1.0'
+  expect has 'env_file: [reader.env, webview-verification.env]' "$COMPOSE_FILE"
+  expect grep -Eq '^WEBVIEW_INTERACTIVE_TOKEN=[0-9a-f]{64}$' "$STATE_DIR/webview-verification.env"
+  printf 'PASS %s first compatible WebView install with a flow-style Reader env file\n' "$entry"
+
+  if [[ -n $validator ]]; then
+    reset workspace-override
+    install_reader latest
+    install_webview
+    sed -i '/^  webview:$/a\    environment:\n      WEBVIEW_INTERACTIVE_TOKEN: "fixture-overrides-the-shared-secret"' "$COMPOSE_FILE"
+    snapshot
+    clear_calls
+    run_fail $'8\n2\n1.1.0'
+    config_unchanged
+    expect has '未读取同一份验证密钥' "$STATE_DIR/menu.log"
+    reject test -e "$STATE_DIR/webview-verification.env"
+    no_webview_actions
+    printf 'PASS %s preserves existing containers when a Compose entry overrides the shared token\n' "$entry"
+  fi
 
   if [[ -n $validator ]]; then
     reset explicit-network
