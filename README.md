@@ -17,6 +17,14 @@ wget -N https://raw.githubusercontent.com/1432433gg/mihomo-next/main/install.sh 
 
 两种只能选一种：装了其中一种后再选另一种，脚本会提示并停止；要换请重装系统。重复安装同一种可以，会沿用原来的 UUID、密钥或密码。
 
+## v1.1.4
+
+已有 v1.1.2 或 v1.1.3 用户可运行现有脚本，选择主菜单「3. 升级脚本」。脚本更新后会自动重新打开菜单，原有部署可继续使用。首次安装可使用上方命令下载 [install.sh](https://raw.githubusercontent.com/1432433gg/mihomo-next/main/install.sh)。在仓库检出目录里运行时，脚本使用本地模板。单独下载脚本时，模板从原仓库的组件目录获取。
+
+- Reader 与 WebView 的同版本修复会保存两项服务对同一验证密钥的引用，复用符合当前配置的容器和已安装的镜像，并保留刻意停止的服务。保存版本记录失败时会恢复原配置，Reader 会继续使用原有数据卷。
+- 菜单「8 → 3」分别报告 Reader 本机 HTTP、Caddy 本机 HTTPS 与 Reader 路由、WebView HTTP 和 Chromium 渲染的结果。Docker 查询设有时限，超时时指出对应阶段，输出中省略验证密钥。
+- Caddy 只对配置的域名做 HTTP 跳转，并保留所选的外部 HTTPS 端口。安装状态与本机 TLS 就绪状态分别显示。本机 HTTPS 验证覆盖 Caddy 到 Reader 的访问。公网入口、证书签发与自动续期取决于服务器的实际部署环境。
+
 ## 要求
 
 - Debian 10+ 或 Ubuntu 20.04+，amd64 / arm64，root 用户
