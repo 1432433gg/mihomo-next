@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
-baseline=8085b9fd67a16a35a410bebff36927cf8952003c
+baseline=af4c03c4f0ae5393a3b3eb2aac56d5a9733e5b44
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 export SELF_UPDATE_INSTALLER="$scratch/install.sh"
@@ -11,8 +11,11 @@ export SELF_UPDATE_TRACE="$scratch/trace"
 export SELF_UPDATE_URL="https://raw.githubusercontent.com/1432433gg/mihomo-next/main/install.sh"
 
 git -C "$repo" show "$baseline:install.sh" >"$SELF_UPDATE_INSTALLER"
-grep -Fx 'SCRIPT_VERSION="1.1.1"' "$SELF_UPDATE_INSTALLER"
-grep -Fx 'SCRIPT_VERSION="1.1.2"' "$SELF_UPDATE_DOWNLOAD"
+baseline_blob=$(git -C "$repo" rev-parse "$baseline:install.sh")
+[[ $(git -C "$repo" hash-object --no-filters "$SELF_UPDATE_INSTALLER") == "$baseline_blob" ]]
+printf 'Official baseline: %s (installer blob %s)\n' "$baseline" "$baseline_blob"
+grep -Fx 'SCRIPT_VERSION="1.1.2"' "$SELF_UPDATE_INSTALLER"
+grep -Fx 'SCRIPT_VERSION="1.1.3"' "$SELF_UPDATE_DOWNLOAD"
 [[ ! -e $scratch/.git ]]
 
 cat >"$scratch/host-fixture.sh" <<'FIXTURE'
@@ -54,19 +57,23 @@ run_upgrade() {
 
 run_upgrade $'3\n0' upgrade.log
 cmp "$SELF_UPDATE_INSTALLER" "$SELF_UPDATE_DOWNLOAD"
-grep -F '已从 1.1.1 升级到 1.1.2' upgrade.log
-grep -F '[1.1.2]' upgrade.log
-printf 'launch 1.1.1\ndownload %s\nreplace %s\nlaunch 1.1.2\n' \
+grep -F '已从 1.1.2 升级到 1.1.3' upgrade.log
+grep -F '[1.1.3]' upgrade.log
+printf 'launch 1.1.2\ndownload %s\nreplace %s\nlaunch 1.1.3\n' \
   "$SELF_UPDATE_URL" "$SELF_UPDATE_INSTALLER" >expected
 diff -u expected "$SELF_UPDATE_TRACE"
+printf 'Upgrade-menu trace:\n'
+cat "$SELF_UPDATE_TRACE"
 
 : >"$SELF_UPDATE_TRACE"
 run_upgrade 3 current.log
 cmp "$SELF_UPDATE_INSTALLER" "$SELF_UPDATE_DOWNLOAD"
-grep -F '[1.1.2]' current.log
-grep -F '已是最新版本 1.1.2' current.log
-printf 'launch 1.1.2\ndownload %s\n' "$SELF_UPDATE_URL" >expected
+grep -F '[1.1.3]' current.log
+grep -F '已是最新版本 1.1.3' current.log
+printf 'launch 1.1.3\ndownload %s\n' "$SELF_UPDATE_URL" >expected
 diff -u expected "$SELF_UPDATE_TRACE"
+printf 'Repeat-menu trace:\n'
+cat "$SELF_UPDATE_TRACE"
 
 printf 'Requested URL: %s\n' "$SELF_UPDATE_URL"
 sha256sum "$SELF_UPDATE_INSTALLER" "$SELF_UPDATE_DOWNLOAD"
