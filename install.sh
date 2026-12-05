@@ -970,7 +970,11 @@ caddy_https_ready() {
 }
 
 caddy_certificate_status() {
-  if ! systemctl is-active --quiet caddy; then
+  local status
+  deployment_probe_command systemctl is-active --quiet caddy && status=0 || status=$?
+  if deployment_probe_timed_out "$status"; then
+    print_warn "Caddy 状态查询超时，HTTPS 尚未验证"
+  elif [[ $status != 0 ]]; then
     print_warn "Caddy 未运行，HTTPS 尚未验证"
   elif ! cert_exists; then
     print_warn "Caddy 已运行，正在等待有效证书"
@@ -1000,24 +1004,44 @@ compose() {
   compose_file "$COMPOSE_FILE" "$@"
 }
 
-compose_file() {
-  local file=$1
-  shift
-  if docker compose version >/dev/null 2>&1; then
-    docker compose -p "$COMPOSE_PROJECT" -f "$file" "$@"
+# Only the read-only diagnostic menu sets a deadline for shared probes.
+deployment_probe_command() {
+  if [[ -n ${deployment_probe_timeout:-} ]]; then
+    timeout --kill-after=1s "$deployment_probe_timeout" "$@"
   else
+    "$@"
+  fi
+}
+
+deployment_probe_timed_out() {
+  [[ $1 == 124 || $1 == 137 ]]
+}
+
+compose_file() {
+  local file=$1 status
+  shift
+  if deployment_probe_command docker compose version >/dev/null 2>&1; then
+    deployment_probe_command docker compose -p "$COMPOSE_PROJECT" -f "$file" "$@"
+  else
+    status=$?
+    if deployment_probe_timed_out "$status"; then return "$status"; fi
     # Compose 1.x reads relative seccomp paths from its working directory.
-    (cd "$(dirname "$file")" && docker-compose -p "$COMPOSE_PROJECT" -f "$(basename "$file")" "$@")
+    (cd "$(dirname "$file")" &&
+      deployment_probe_command docker-compose -p "$COMPOSE_PROJECT" -f "$(basename "$file")" "$@")
   fi
 }
 
 webview_container() {
-  local rows id
+  local rows id status
   [[ -f $COMPOSE_FILE ]] || return 1
-  rows=$(docker ps -a \
+  rows=$(deployment_probe_command docker ps -a \
     --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" \
     --filter 'label=com.docker.compose.service=webview' \
-    --format '{{.ID}} {{.Label "com.docker.compose.oneoff"}}' 2>/dev/null) || return 2
+    --format '{{.ID}} {{.Label "com.docker.compose.oneoff"}}' 2>/dev/null) || {
+    status=$?
+    if deployment_probe_timed_out "$status"; then return "$status"; fi
+    return 2
+  }
   id=$(awk 'NF && tolower($2) != "true" { print $1 }' <<<"$rows")
   [[ -n $id ]] || return 1
   [[ $id != *$'\n'* ]] || return 2
@@ -1206,19 +1230,28 @@ check_workspace_token_file() {
 }
 
 check_workspace_effective_config() {
-  if ! webview_workspace_env_matches "$1"; then
+  local status
+  webview_workspace_env_matches "$1" && return 0
+  status=$?
+  if deployment_probe_timed_out "$status"; then
+    print_error "Docker Compose 验证配置查询超时，请检查 Docker 后重试"
+  else
     print_error "Reader 和 WebView 未读取同一份验证密钥。请检查 Compose 的 env_file 和 WEBVIEW_INTERACTIVE_TOKEN 覆盖项，再从菜单 8 重试。"
-    return 1
   fi
+  return 1
 }
 
 webview_workspace_runtime_matches() (
+  local status
   set -o pipefail
-  docker inspect -f '{{range .Config.Env}}{{if eq (index (split . "=") 0) "WEBVIEW_INTERACTIVE_TOKEN"}}{{println (json .)}}{{end}}{{end}}' "$1" 2>/dev/null | awk '
+  deployment_probe_command docker inspect -f '{{range .Config.Env}}{{if eq (index (split . "=") 0) "WEBVIEW_INTERACTIVE_TOKEN"}}{{println (json .)}}{{end}}{{end}}' "$1" 2>/dev/null | awk '
     NR == FNR { expected = "\"" $0 "\""; next }
     NF { count++; matches = ($0 == expected) }
     END { exit !(count == 1 && matches) }
-  ' "$STATE_DIR/webview-verification.env" -
+  ' "$STATE_DIR/webview-verification.env" - && return 0
+  status=${PIPESTATUS[0]}
+  if deployment_probe_timed_out "$status"; then return "$status"; fi
+  return 1
 )
 
 ensure_webview_workspace_token() (
@@ -1311,6 +1344,7 @@ stage_webview_workspace_env() (
 # Compose environment entries can override env_file. Compare without printing
 # the rendered configuration or putting the secret in a command argument.
 webview_workspace_env_matches() (
+  local status
   set -o pipefail
   compose_file "$1" config 2>/dev/null | awk '
     NR == FNR { sub(/^[^=]+=/, ""); token = $0; next }
@@ -1323,14 +1357,17 @@ webview_workspace_env_matches() (
       matches[service] = (value == token)
     }
     END { exit !(matches["reader"] && matches["webview"]) }
-  ' "$STATE_DIR/webview-verification.env" -
+  ' "$STATE_DIR/webview-verification.env" - && return 0
+  status=${PIPESTATUS[0]}
+  if deployment_probe_timed_out "$status"; then return "$status"; fi
+  return 1
 )
 
 # Stage next to the live file so Compose resolves the same relative paths.
 deploy_reader() (
   local target=$1 completion=${2:-} reader_ref image_id next previous=""
-  local old_ref="" old_id old_running details had_reader=0 failure="" desired_running=true
-  local managed=0 force_reader=0 companion="" companion_ref companion_id companion_running companion_attempted=0 lookup
+  local old_ref="" old_id old_running details had_reader=0 failure="" desired_running=true reader_attempted=0
+  local managed=0 force_reader=0 repair=0 companion="" companion_ref companion_id companion_running companion_attempted=0 lookup
   valid_image_tag "$target" || { print_error "Reader 版本无效：$target"; return 1; }
   reader_ref="$READER_IMAGE:$target"
   mkdir -p "$STATE_DIR" || return 1
@@ -1390,6 +1427,7 @@ deploy_reader() (
     cp -p "$COMPOSE_FILE" "$previous" && chmod --reference="$COMPOSE_FILE" "$next" || return 1
   fi
   if [[ $had_reader == 1 && $reader_ref == "$old_ref" && ( $force_reader == 1 || -n $companion ) ]]; then
+    repair=1
     image_id=$old_id
     use_installed_image "$reader_ref" "$image_id" || { print_error "无法保留当前 Reader 镜像"; return 1; }
   else
@@ -1408,14 +1446,18 @@ deploy_reader() (
     return 1
   fi
 
-  if [[ $had_reader == 1 && $image_id == "$old_id" && $old_running == false && $force_reader == 1 ]]; then
-    desired_running=false
+  if [[ $repair == 1 && $old_running == false ]]; then desired_running=false; fi
+  if [[ $repair != 1 || $force_reader == 1 ]] ||
+     { [[ $desired_running == true ]] && ! reader_service_ready reader "$reader_ref" "$image_id"; }; then
+    reader_attempted=1
+    if ! apply_compose_service reader "$reader_ref" "$image_id" "$desired_running" "$force_reader"; then
+      failure="Reader 启动或健康检查失败，请通过菜单 8 的部署诊断检查服务"
+    fi
   fi
-  if ! apply_compose_service reader "$reader_ref" "$image_id" "$desired_running" "$force_reader"; then
-    failure="Reader 启动或健康检查失败，请通过菜单 8 的部署诊断检查服务"
-  elif [[ $managed == 1 ]] && ! webview_workspace_runtime_matches reader-next; then
+  if [[ -z $failure && $managed == 1 ]] && ! webview_workspace_runtime_matches reader-next; then
     failure="Reader 容器的验证配置未同步"
-  elif [[ -n $companion ]]; then
+  fi
+  if [[ -z $failure && -n $companion ]]; then
     companion_attempted=1
     if ! use_installed_image "$companion_ref" "$companion_id" ||
        ! apply_compose_service webview "$companion_ref" "$companion_id" "$companion_running" 1 ||
@@ -1448,7 +1490,7 @@ deploy_reader() (
        ! restore_compose_service webview "$companion_ref" "$companion_id" "$companion_running"; then
       print_error "WebView 自动恢复未通过，请通过菜单 8 检查原部署"
     fi
-    if [[ $had_reader == 1 ]]; then
+    if [[ $had_reader == 1 && $reader_attempted == 1 ]]; then
       if restore_compose_service reader "$old_ref" "$old_id" "$old_running"; then
         print_ok "已恢复原 Reader 部署和数据卷"
       else
@@ -1610,7 +1652,7 @@ install_all() {
   fi
 
   if wait_for_cert; then
-    print_ok "安装完成，HTTPS 已就绪"
+    print_ok "安装完成，本机 HTTPS 和 Reader 路由已就绪"
   else
     print_warn "服务已安装，HTTPS 尚未就绪"
   fi
@@ -1856,7 +1898,7 @@ NODE
 }
 
 reader_deployment_diagnostics() {
-  local webview state
+  local webview state status deployment_probe_timeout=4s
   load_info && require_reality || return 1
   if reader_http_ready "http://127.0.0.1:$READER_PORT/"; then
     print_ok "Reader 本机 HTTP 可用"
@@ -1864,16 +1906,24 @@ reader_deployment_diagnostics() {
     print_warn "Reader 本机 HTTP 未就绪"
   fi
   caddy_certificate_status
-  if ! webview=$(webview_container); then
+  webview=$(webview_container) && status=0 || status=$?
+  if deployment_probe_timed_out "$status"; then
+    print_warn "Docker 容器查找超时，未能定位 WebView"
+    return 0
+  elif [[ $status != 0 ]]; then
     print_warn "未找到唯一的 WebView 容器，请检查菜单 8 的安装状态"
     return 0
   fi
-  state=$(timeout 4s docker inspect -f '{{.State.Running}}' "$webview" 2>/dev/null) || state=unknown
+  state=$(deployment_probe_command docker inspect -f '{{.State.Running}}' "$webview" 2>/dev/null) && status=0 || status=$?
+  if deployment_probe_timed_out "$status"; then
+    print_warn "WebView 容器状态查询超时"
+    return 0
+  fi
   if [[ $state == false ]]; then
     print_warn "WebView 当前已停止"
     return 0
   fi
-  if [[ $state != true ]] || ! timeout 4s docker exec "$webview" node -e '
+  if [[ $status != 0 || $state != true ]] || ! deployment_probe_command docker exec "$webview" node -e '
     fetch("http://127.0.0.1:8050/health", {signal: AbortSignal.timeout(2500)})
       .then(response => { if (!response.ok) process.exitCode = 1 })
       .catch(() => { process.exitCode = 1 })
@@ -1891,6 +1941,8 @@ reader_deployment_diagnostics() {
     check_workspace_token_file && check_workspace_effective_config "$COMPOSE_FILE" || return 1
     if webview_workspace_runtime_matches reader-next && webview_workspace_runtime_matches "$webview"; then
       print_ok "Reader 和 WebView 容器的验证配置一致"
+    elif deployment_probe_timed_out "$?"; then
+      print_warn "容器验证配置查询超时，请检查 Docker 后重试"
     else
       print_warn "运行容器的验证配置待同步，请通过菜单 8 选择当前 WebView 版本重跑"
     fi
@@ -2159,7 +2211,8 @@ update_webview() (
   local new_service=0 network_model network
   local next="" previous="" version_file="" profile="" TEMPLATE_TMP=""
   local failure="" latest=0 restored=1
-  local workspace_token="" reconfigure_reader=0 reconfigure_webview=0 webview_attempted=0 desired_running=true
+  local workspace_token="" workspace_config="" reconfigure_reader=0 reconfigure_webview=0
+  local webview_attempted=0 desired_running=true compose_changed=0
 
   load_info || return 1
   require_reality || return 1
@@ -2277,7 +2330,7 @@ update_webview() (
   fi
 
   if [[ -n $workspace_token ]]; then
-    if ! stage_webview_workspace_env "$next" >/dev/null; then
+    if ! workspace_config=$(stage_webview_workspace_env "$next"); then
       print_error "无法配置 WebView 工作区验证，请检查验证密钥文件和 Compose 配置"
       return 1
     fi
@@ -2294,7 +2347,8 @@ update_webview() (
     fi
   fi
 
-  if [[ $first == 0 && $ref == "$old_ref" && ( $reconfigure_reader == 1 || $reconfigure_webview == 1 ) ]]; then
+  if [[ $first == 0 && $ref == "$old_ref" &&
+        ( $reconfigure_reader == 1 || $reconfigure_webview == 1 || $workspace_config == changed ) ]]; then
     image_id=$old_id
     use_installed_image "$ref" "$image_id" || { print_error "无法保留当前 WebView 镜像"; return 1; }
   else
@@ -2312,24 +2366,14 @@ update_webview() (
   if [[ $first == 0 && $ref == "$old_ref" && $image_id == "$old_id" && $old_running == false ]]; then
     desired_running=false
   fi
-  if [[ $reconfigure_reader == 0 && $reconfigure_webview == 0 && $ref == "$old_ref" && $image_id == "$old_id" ]] &&
-     { [[ $desired_running == false ]] || reader_service_ready webview "$ref" "$image_id"; }; then
-    if ! mv -fT "$version_file" "$STATE_DIR/webview-version"; then
-      print_error "保存 WebView 版本失败"
+  # Save validated token references even when neither container needs recreation.
+  if ! cmp -s "$next" "$COMPOSE_FILE"; then
+    if ! mv -fT "$next" "$COMPOSE_FILE"; then
+      [[ $ref != "$old_ref" ]] || docker image tag "$old_id" "$old_ref"
+      print_error "无法替换 WebView Compose 配置"
       return 1
     fi
-    if [[ $latest == 1 ]]; then
-      print_ok "WebView 已是最新版 $old_version"
-    else
-      print_ok "WebView 已是 $old_version"
-    fi
-    return 0
-  fi
-
-  if ! mv -fT "$next" "$COMPOSE_FILE"; then
-    [[ $ref != "$old_ref" ]] || docker image tag "$old_id" "$old_ref"
-    print_error "无法替换 WebView Compose 配置"
-    return 1
+    compose_changed=1
   fi
   if [[ $first == 1 || $reconfigure_webview == 1 || $ref != "$old_ref" || $image_id != "$old_id" ]] ||
      { [[ $desired_running == true ]] && ! reader_service_ready webview "$ref" "$image_id"; }; then
@@ -2363,7 +2407,7 @@ update_webview() (
       print_error "未能清理本次创建的 WebView 容器"
       restored=0
     fi
-    if ! mv -fT "$previous" "$COMPOSE_FILE"; then
+    if [[ $compose_changed == 1 ]] && ! mv -fT "$previous" "$COMPOSE_FILE"; then
       print_error "无法恢复 Compose 文件，原配置保存在 $previous"
       previous=""
       profile=""
@@ -2388,8 +2432,14 @@ update_webview() (
   workspace_token=""
   if [[ $first == 1 ]]; then
     print_ok "WebView $target 已安装"
-  elif [[ $ref == "$old_ref" && $image_id == "$old_id" && ( $reconfigure_reader == 1 || $reconfigure_webview == 1 ) ]]; then
-    print_ok "WebView $target 的验证配置已同步"
+  elif [[ $ref == "$old_ref" && $image_id == "$old_id" ]]; then
+    if [[ $reconfigure_reader == 1 || $reconfigure_webview == 1 || $workspace_config == changed ]]; then
+      print_ok "WebView $target 的验证配置已同步"
+    elif [[ $latest == 1 ]]; then
+      print_ok "WebView 已是最新版 $old_version"
+    else
+      print_ok "WebView 已是 $old_version"
+    fi
   else
     print_ok "WebView 已从 $old_version 更新到 $target"
   fi

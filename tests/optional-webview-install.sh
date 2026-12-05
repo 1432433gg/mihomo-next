@@ -57,6 +57,12 @@ timeout() {
   shift
   "$@"
 }
+mv() {
+  if [[ ${!#} == "$STATE_DIR/webview-version" && -e $STATE_DIR/fail-version-record ]]; then
+    return 1
+  fi
+  command mv "$@"
+}
 reader_http_ready() {
   local failed
   if [[ -f $STATE_DIR/fail-reader-http-ref ]]; then
@@ -403,6 +409,65 @@ for entry in plugin standalone; do
   [[ $(grep -c 'webview-verification.env' "$COMPOSE_FILE") == 2 ]] || fail 'unexpected verification env references'
   data_intact
   printf 'PASS %s workspace token migration, rollback, same-version update and Reader reinstall\n' "$entry"
+
+  reset same-version-compose-drift
+  install_reader 1.2.1
+  install_webview
+  snapshot
+  run_ok $'8\n2\n1.1.1'
+  token_file=$STATE_DIR/webview-verification.env
+  cp "$token_file" "$STATE_DIR/saved-token"
+  for service in reader webview; do
+    expect cmp -s "$token_file" "$STATE_DIR/$service.token"
+    cp "$STATE_DIR/$service.container" "$STATE_DIR/$service.before"
+  done
+  sed 's|webview-next:1.0.0|webview-next:1.1.1|' "$STATE_DIR/before.yaml" >"$COMPOSE_FILE"
+  snapshot
+  reject has 'webview-verification.env' "$COMPOSE_FILE"
+  touch "$STATE_DIR/fail-version-record"
+  clear_calls
+  run_fail $'8\n2\n1.1.1'
+  expect has '保存 WebView 版本失败' "$STATE_DIR/menu.log"
+  config_unchanged
+  reject grep -Eq '^(pull |compose (up|stop|rm))' "$calls"
+  expect grep -Fxq '1.1.1' "$STATE_DIR/webview-version"
+  rm "$STATE_DIR/fail-version-record"
+
+  clear_calls
+  run_ok $'8\n2\n1.1.1'
+  expect has '验证配置已同步' "$STATE_DIR/menu.log"
+  for service in reader webview; do
+    resolved_service "$service" "$COMPOSE_FILE" >"$STATE_DIR/$service.source"
+    expect has 'webview-verification.env' "$STATE_DIR/$service.source"
+    expect cmp -s "$STATE_DIR/$service.before" "$STATE_DIR/$service.container"
+    expect cmp -s "$token_file" "$STATE_DIR/$service.token"
+  done
+  expect cmp -s "$token_file" "$STATE_DIR/saved-token"
+  expect webview_workspace_env_matches "$COMPOSE_FILE"
+  reject grep -Eq '^(pull |compose (up|stop|rm))' "$calls"
+  reject grep -qFf "$token_file" "$STATE_DIR/menu.log" "$calls"
+  data_intact
+  printf 'PASS %s same-version repairs saved Compose references without recreating matching containers\n' "$entry"
+
+  reset stopped-reader-companion-repair
+  install_reader 1.2.1
+  run_ok $'8\n2\n1.1.1'
+  compose stop reader
+  cp "$STATE_DIR/reader.container" "$STATE_DIR/reader.before"
+  cp "$STATE_DIR/reader.token" "$STATE_DIR/reader.before-token"
+  printf 'WEBVIEW_INTERACTIVE_TOKEN=stale-companion\n' >"$STATE_DIR/webview.token"
+  snapshot
+  clear_calls
+  run_ok $'8\n1\n1.2.1'
+  expect has '保持停止' "$STATE_DIR/menu.log"
+  expect cmp -s "$STATE_DIR/reader.before" "$STATE_DIR/reader.container"
+  expect cmp -s "$STATE_DIR/reader.before-token" "$STATE_DIR/reader.token"
+  expect cmp -s "$STATE_DIR/webview-verification.env" "$STATE_DIR/webview.token"
+  expect has 'compose up -d --no-deps --force-recreate webview' "$calls"
+  reject grep -Eq '^(pull |compose (up|stop|rm).* reader$)' "$calls"
+  config_unchanged
+  data_intact
+  printf 'PASS %s companion-only same-version repair leaves stopped Reader and its image intact\n' "$entry"
 
   reset workspace-fresh
   install_reader latest
