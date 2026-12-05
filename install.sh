@@ -711,41 +711,43 @@ write_mihomo_service() {
   systemctl daemon-reload
 }
 
-write_mihomo_config() {
+render_mihomo_config() {
+  local destination=$1
   if [[ $MODE == ss ]]; then
-    render_template mihomo/shadowsocks-2022.yaml "$MIHOMO_CONF" PORT="$PORT" SS_PASSWORD="$SS_PASSWORD" || return 1
+    render_template mihomo/shadowsocks-2022.yaml "$destination" PORT="$PORT" SS_PASSWORD="$SS_PASSWORD"
   else
-    render_template mihomo/vless-reality.yaml "$MIHOMO_CONF" \
-      DOMAIN="$DOMAIN" PORT="$PORT" UUID="$UUID" PRIVATE_KEY="$PRIVATE_KEY" || return 1
+    render_template mihomo/vless-reality.yaml "$destination" \
+      DOMAIN="$DOMAIN" PORT="$PORT" UUID="$UUID" PRIVATE_KEY="$PRIVATE_KEY"
   fi
-  chmod 600 "$MIHOMO_CONF"
 }
 
+write_mihomo_config() (
+  local next
+  next=$(mktemp "$MIHOMO_CONF_DIR/.config.XXXXXX") || return 1
+  trap 'rm -f -- "$next"' EXIT
+  render_mihomo_config "$next" && chmod 600 "$next" &&
+    check_mihomo_config "$next" && mv -fT "$next" "$MIHOMO_CONF"
+)
+
 check_mihomo_config() {
-  local out
-  if ! out=$("$MIHOMO_BIN" -t -d "$MIHOMO_CONF_DIR" 2>&1); then
-    echo "$out" | tail -n 5
-    print_error "Mihomo 配置检查未通过"
+  if ! "$MIHOMO_BIN" -t -d "$MIHOMO_CONF_DIR" -f "${1:-$MIHOMO_CONF}" >/dev/null 2>&1; then
+    print_error "Mihomo 配置检查未通过，请检查监听端口和当前安装模式的配置"
     return 1
   fi
 }
 
 # 配置文件是不是按脚本模板原样生成的（没加分流之类的改动）
-config_is_default() {
-  local saved=$MIHOMO_CONF tmp rc=1
+config_is_default() (
+  local tmp
   tmp=$(mktemp) || return 1
-  MIHOMO_CONF=$tmp
-  write_mihomo_config >/dev/null 2>&1 && cmp -s "$tmp" "$saved" && rc=0
-  MIHOMO_CONF=$saved
-  rm -f "$tmp"
-  return $rc
-}
+  trap 'rm -f -- "$tmp"' EXIT
+  render_mihomo_config "$tmp" >/dev/null 2>&1 && cmp -s "$tmp" "$MIHOMO_CONF"
+)
 
 # 只替换 listeners 里第一处 key 的值，引号和行尾注释保留，其他内容不动
 replace_config_value() {
-  local key=$1 value=$2 tmp
-  tmp=$(mktemp) || return 1
-  if ! awk -v key="$key" -v val="$value" '
+  local key=$1 value=$2 destination=$3
+  awk -v key="$key" -v val="$value" '
     /^listeners:/ { inl = 1 }
     inl && !done && match($0, "^[ \t]*(-[ \t]+)?" key ":[ \t]*") {
       prefix = substr($0, 1, RLENGTH)
@@ -766,12 +768,7 @@ replace_config_value() {
     }
     { print }
     END { exit done ? 0 : 1 }
-  ' "$MIHOMO_CONF" >"$tmp"; then
-    rm -f "$tmp"
-    return 1
-  fi
-  cat "$tmp" >"$MIHOMO_CONF"
-  rm -f "$tmp"
+  ' "$MIHOMO_CONF" >"$destination"
 }
 
 # 改配置（菜单 4、5）前先看配置文件的情况，结果放在 CONFIG_STATE：
@@ -798,29 +795,21 @@ inspect_config() {
   fi
 }
 
-# 把新值写进配置文件：改过的只替换这一项（检查不通过就恢复原样），否则按模板生成
-apply_config_change() {
-  local key=$1 value=$2 orig
+# 先检查暂存配置，再原子替换正在使用的文件。
+apply_config_change() (
+  local key=$1 value=$2 next
   if [[ $CONFIG_STATE != custom ]]; then
     write_mihomo_config
     return
   fi
-  orig=$(mktemp) || return 1
-  cat "$MIHOMO_CONF" >"$orig"
-  if ! replace_config_value "$key" "$value"; then
-    cat "$orig" >"$MIHOMO_CONF"
-    rm -f "$orig"
+  next=$(mktemp "$MIHOMO_CONF_DIR/.config.XXXXXX") || return 1
+  trap 'rm -f -- "$next"' EXIT
+  if ! replace_config_value "$key" "$value" "$next"; then
     print_error "$MIHOMO_CONF 的 listeners 里没找到 $key，没有修改"
     return 1
   fi
-  if ! check_mihomo_config >/dev/null 2>&1; then
-    cat "$orig" >"$MIHOMO_CONF"
-    rm -f "$orig"
-    print_error "改完 $key 后配置检查没通过，$MIHOMO_CONF 已恢复原样"
-    return 1
-  fi
-  rm -f "$orig"
-}
+  chmod 600 "$next" && check_mihomo_config "$next" && mv -fT "$next" "$MIHOMO_CONF"
+)
 
 restart_mihomo() {
   check_mihomo_config || return 1
@@ -932,17 +921,19 @@ write_caddy_service() {
 
 # 80 端口跳转到 https://域名，Reality 端口不是 443 时带上端口。
 # Caddy 自带的跳转在模板里关掉了：它会跳到本机的 8443，外面打不开
-write_caddy_config() {
-  local suffix=""
+write_caddy_config() (
+  local suffix="" next
   [[ $PORT == 443 ]] || suffix=":$PORT"
-  render_template caddy/caddy.json "$CADDY_CONF" DOMAIN="$DOMAIN" PORT_SUFFIX="$suffix"
-}
+  next=$(mktemp "$CADDY_CONF_DIR/.caddy.XXXXXX") || return 1
+  trap 'rm -f -- "$next"' EXIT
+  render_template caddy/caddy.json "$next" DOMAIN="$DOMAIN" PORT_SUFFIX="$suffix" &&
+    check_caddy_config "$next" && mv -fT "$next" "$CADDY_CONF"
+)
 
 check_caddy_config() {
-  local out
-  if ! out=$(XDG_DATA_HOME=$CADDY_XDG XDG_CONFIG_HOME=$CADDY_XDG "$CADDY_BIN" validate --config "$CADDY_CONF" 2>&1); then
-    echo "$out" | tail -n 5
-    print_error "Caddy 配置检查未通过"
+  if ! XDG_DATA_HOME=$CADDY_XDG XDG_CONFIG_HOME=$CADDY_XDG "$CADDY_BIN" validate \
+       --config "${1:-$CADDY_CONF}" >/dev/null 2>&1; then
+    print_error "Caddy 配置检查未通过，请检查域名和反代配置"
     return 1
   fi
 }
@@ -961,19 +952,46 @@ restart_caddy() {
 }
 
 cert_exists() {
-  compgen -G "$CADDY_DATA/certificates/*/$DOMAIN/$DOMAIN.crt" >/dev/null
+  local cert
+  for cert in "$CADDY_DATA"/certificates/*/"$DOMAIN/$DOMAIN.crt"; do
+    [[ -f $cert ]] && openssl x509 -checkend 0 -noout -in "$cert" >/dev/null 2>&1 && return 0
+  done
+  return 1
+}
+
+reader_http_ready() {
+  local status
+  status=$(curl --noproxy '*' --connect-timeout 2 --max-time 3 -s -o /dev/null -w '%{http_code}' "$@") || return 1
+  [[ $status =~ ^(2[0-9][0-9]|3[0-9][0-9]|401|403)$ ]]
+}
+
+caddy_https_ready() {
+  reader_http_ready --resolve "$DOMAIN:$CADDY_TLS_PORT:127.0.0.1" "https://$DOMAIN:$CADDY_TLS_PORT/"
+}
+
+caddy_certificate_status() {
+  if ! systemctl is-active --quiet caddy; then
+    print_warn "Caddy 未运行，HTTPS 尚未验证"
+  elif ! cert_exists; then
+    print_warn "Caddy 已运行，正在等待有效证书"
+  elif ! caddy_https_ready; then
+    print_warn "已找到证书，HTTPS 握手或 Reader 路由尚未就绪"
+  else
+    print_ok "本机 HTTPS 和 Reader 路由已就绪"
+  fi
 }
 
 wait_for_cert() {
-  print_info "等待 Caddy 申请证书（最多 90 秒）"
-  for _ in $(seq 1 45); do
-    if cert_exists; then
-      print_ok "证书已就绪"
+  local deadline=$((SECONDS + 85))
+  print_info "等待 Caddy 证书和本机 HTTPS（最多 90 秒）"
+  while ((SECONDS < deadline)); do
+    if cert_exists && caddy_https_ready; then
+      print_ok "本机 HTTPS 和 Reader 路由已就绪"
       return 0
     fi
     sleep 2
   done
-  print_warn "暂时还没拿到证书。请确认域名已解析到本机、80 端口能从外网访问，Caddy 会自动重试"
+  print_warn "本机 HTTPS 尚未就绪。请检查域名解析和公网 80 端口，Caddy 会自动重试"
   return 1
 }
 
@@ -1089,15 +1107,21 @@ reader_service_ready() {
   if [[ $(docker inspect -f '{{.Config.Image}} {{.Image}}' "$id" 2>/dev/null) != "$image $expected_id" ]]; then
     return 1
   fi
-  local attempt
-  for ((attempt=0; attempt<45; attempt++)); do
+  local attempt deadline=$((SECONDS + 87))
+  for ((attempt=0; attempt<45 && SECONDS<deadline; attempt++)); do
     status=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id" 2>/dev/null)
     case "$status" in
-      healthy) return 0 ;;
-      running) [[ $name != webview ]] && return 0; return 1 ;;
-      starting|created|restarting) sleep 2 ;;
+      healthy|running)
+        if [[ $name == webview ]]; then
+          [[ $status == healthy ]]
+          return
+        fi
+        reader_http_ready "http://127.0.0.1:$READER_PORT/" && return 0
+        ;;
+      starting|created|restarting) ;;
       *) return 1 ;;
     esac
+    sleep 2
   done
   return 1
 }
@@ -1125,20 +1149,33 @@ stage_compose_image() {
   ' "$COMPOSE_FILE" >"$destination"
 }
 
-restore_compose_service() {
-  local service=$1 ref=$2 image_id=$3 running=$4 container
-  docker image tag "$image_id" "$ref" || return 1
+apply_compose_service() {
+  local service=$1 ref=$2 image_id=$3 running=$4 force=${5:-0} container
+  local -a options=(--no-deps)
+  [[ $force != 1 ]] || options+=(--force-recreate)
   if [[ $running == true ]]; then
-    compose up -d --no-deps "$service" && reader_service_ready "$service" "$ref" "$image_id"
+    compose up -d "${options[@]}" "$service" >/dev/null 2>&1 &&
+      reader_service_ready "$service" "$ref" "$image_id"
   else
-    compose up --no-start --no-deps "$service" && compose stop "$service" || return 1
+    compose up --no-start "${options[@]}" "$service" >/dev/null 2>&1 &&
+      compose stop "$service" >/dev/null 2>&1 || return 1
     if [[ $service == reader ]]; then
       container=reader-next
     else
       container=$(webview_container) || return 1
     fi
-    [[ $(docker inspect -f '{{.Config.Image}} {{.Image}} {{.State.Running}}' "$container") == "$ref $image_id false" ]]
+    [[ $(docker inspect -f '{{.Config.Image}} {{.Image}} {{.State.Running}}' "$container" 2>/dev/null) == "$ref $image_id false" ]]
   fi
+}
+
+use_installed_image() {
+  local ref=$1 image_id=$2
+  [[ $(docker image inspect -f '{{.Id}}' "$ref" 2>/dev/null) == "$image_id" ]] ||
+    docker image tag "$image_id" "$ref" >/dev/null 2>&1
+}
+
+restore_compose_service() {
+  use_installed_image "$2" "$3" && apply_compose_service "$@"
 }
 
 webview_supports_workspace() {
@@ -1146,12 +1183,48 @@ webview_supports_workspace() {
     (( 10#${BASH_REMATCH[1]} > 1 || (10#${BASH_REMATCH[1]} == 1 && 10#${BASH_REMATCH[2]} >= 1) ))
 }
 
+webview_workspace_token_valid() {
+  local file=$STATE_DIR/webview-verification.env
+  [[ -f $file && ! -L $file ]] &&
+    LC_ALL=C grep -Eq '^WEBVIEW_INTERACTIVE_TOKEN=[0-9a-f]{64}$' "$file" &&
+    [[ $(wc -l <"$file") == 1 ]] && chmod 600 "$file"
+}
+
+compose_uses_workspace_token() {
+  [[ -f $1 ]] && awk '
+    /^[[:space:]]*#/ { next }
+    /(^|[^[:alnum:]_.-])webview-verification\.env([^[:alnum:]_.-]|$)/ { found = 1 }
+    END { exit !found }
+  ' "$1"
+}
+
+check_workspace_token_file() {
+  if ! webview_workspace_token_valid; then
+    print_error "托管验证密钥文件缺失或无效。请恢复原 webview-verification.env（权限 600），再从菜单 8 更新 WebView。"
+    return 1
+  fi
+}
+
+check_workspace_effective_config() {
+  if ! webview_workspace_env_matches "$1"; then
+    print_error "Reader 和 WebView 未读取同一份验证密钥。请检查 Compose 的 env_file 和 WEBVIEW_INTERACTIVE_TOKEN 覆盖项，再从菜单 8 重试。"
+    return 1
+  fi
+}
+
+webview_workspace_runtime_matches() (
+  set -o pipefail
+  docker inspect -f '{{range .Config.Env}}{{if eq (index (split . "=") 0) "WEBVIEW_INTERACTIVE_TOKEN"}}{{println (json .)}}{{end}}{{end}}' "$1" 2>/dev/null | awk '
+    NR == FNR { expected = "\"" $0 "\""; next }
+    NF { count++; matches = ($0 == expected) }
+    END { exit !(count == 1 && matches) }
+  ' "$STATE_DIR/webview-verification.env" -
+)
+
 ensure_webview_workspace_token() (
   local file=$STATE_DIR/webview-verification.env token temporary
   if [[ -e $file || -L $file ]]; then
-    [[ -f $file && ! -L $file ]] || return 1
-    LC_ALL=C grep -Eq '^WEBVIEW_INTERACTIVE_TOKEN=[0-9a-f]{64}$' "$file" &&
-      [[ $(wc -l <"$file") == 1 ]] && chmod 600 "$file" || return 1
+    webview_workspace_token_valid || return 1
     echo existing
     return
   fi
@@ -1256,7 +1329,8 @@ webview_workspace_env_matches() (
 # Stage next to the live file so Compose resolves the same relative paths.
 deploy_reader() (
   local target=$1 completion=${2:-} reader_ref image_id next previous=""
-  local old_ref="" old_id old_running details had_reader=0 out failure=""
+  local old_ref="" old_id old_running details had_reader=0 failure="" desired_running=true
+  local managed=0 force_reader=0 companion="" companion_ref companion_id companion_running companion_attempted=0 lookup
   valid_image_tag "$target" || { print_error "Reader 版本无效：$target"; return 1; }
   reader_ref="$READER_IMAGE:$target"
   mkdir -p "$STATE_DIR" || return 1
@@ -1288,7 +1362,25 @@ deploy_reader() (
   if ! docker compose version >/dev/null 2>&1 && ! grep -q '^version:' "$next"; then
     sed -i '1i version: "2.3"' "$next" || return 1
   fi
-  if ! compose_file "$next" config -q; then
+  if compose_uses_workspace_token "$next"; then
+    managed=1
+    check_workspace_token_file && check_workspace_effective_config "$next" || return 1
+    if [[ $had_reader == 1 ]] && ! webview_workspace_runtime_matches reader-next; then
+      force_reader=1
+    fi
+    if companion=$(webview_container); then
+      if ! webview_workspace_runtime_matches "$companion"; then
+        details=$(docker inspect -f '{{.Config.Image}} {{.Image}} {{.State.Running}}' "$companion" 2>/dev/null) || return 1
+        read -r companion_ref companion_id companion_running <<<"$details"
+      else
+        companion=""
+      fi
+    else
+      lookup=$?
+      [[ $lookup == 1 ]] || { print_error "无法唯一识别项目的 WebView 容器"; return 1; }
+    fi
+  fi
+  if ! compose_file "$next" config -q >/dev/null 2>&1; then
     print_error "Docker Compose 配置校验失败，请检查 Compose 版本和模板"
     return 1
   fi
@@ -1297,13 +1389,18 @@ deploy_reader() (
     previous=$(mktemp "$STATE_DIR/.reader-previous.XXXXXX") || return 1
     cp -p "$COMPOSE_FILE" "$previous" && chmod --reference="$COMPOSE_FILE" "$next" || return 1
   fi
-  print_info "下载 Reader 镜像 $reader_ref"
-  if ! docker pull "$reader_ref"; then
-    print_error "Reader 镜像拉取失败：$reader_ref"
-    return 1
+  if [[ $had_reader == 1 && $reader_ref == "$old_ref" && ( $force_reader == 1 || -n $companion ) ]]; then
+    image_id=$old_id
+    use_installed_image "$reader_ref" "$image_id" || { print_error "无法保留当前 Reader 镜像"; return 1; }
+  else
+    print_info "下载 Reader 镜像 $reader_ref"
+    if ! docker pull "$reader_ref"; then
+      print_error "Reader 镜像拉取失败：$reader_ref"
+      return 1
+    fi
+    image_id=$(docker image inspect -f '{{.Id}}' "$reader_ref") || image_id=""
   fi
-  if ! image_id=$(docker image inspect -f '{{.Id}}' "$reader_ref") ||
-     ! mv -fT "$next" "$COMPOSE_FILE"; then
+  if [[ -z $image_id ]] || ! mv -fT "$next" "$COMPOSE_FILE"; then
     if [[ $had_reader == 1 && $reader_ref == "$old_ref" ]]; then
       docker image tag "$old_id" "$old_ref"
     fi
@@ -1311,15 +1408,27 @@ deploy_reader() (
     return 1
   fi
 
-  if ! out=$(compose up -d --no-deps reader 2>&1); then
-    printf '%s\n' "$out" | tail -n 8 >&2
-    failure="Docker Compose 启动失败"
-  elif ! reader_service_ready reader "$reader_ref" "$image_id"; then
-    failure="Reader $target 未通过健康检查"
-  elif [[ $completion == save-info ]] && ! save_info; then
+  if [[ $had_reader == 1 && $image_id == "$old_id" && $old_running == false && $force_reader == 1 ]]; then
+    desired_running=false
+  fi
+  if ! apply_compose_service reader "$reader_ref" "$image_id" "$desired_running" "$force_reader"; then
+    failure="Reader 启动或健康检查失败，请通过菜单 8 的部署诊断检查服务"
+  elif [[ $managed == 1 ]] && ! webview_workspace_runtime_matches reader-next; then
+    failure="Reader 容器的验证配置未同步"
+  elif [[ -n $companion ]]; then
+    companion_attempted=1
+    if ! use_installed_image "$companion_ref" "$companion_id" ||
+       ! apply_compose_service webview "$companion_ref" "$companion_id" "$companion_running" 1 ||
+       ! companion=$(webview_container) || ! webview_workspace_runtime_matches "$companion"; then
+      failure="WebView 容器的验证配置未同步"
+    fi
+  fi
+  if [[ -z $failure && $completion == save-info ]] && ! save_info; then
     failure="安装目录的版本记录保存失败"
-  elif [[ $completion == reinstall ]] && ! finish_reality_reinstall; then
+  elif [[ -z $failure && $completion == reinstall ]] && ! finish_reality_reinstall; then
     failure="入口重新配置失败，正在恢复原 Reader 部署"
+  elif [[ -z $failure && $completion == fresh ]] && ! finish_reality_install; then
+    failure="入口配置失败，正在恢复 Reader 部署"
   fi
   if [[ -n $failure ]]; then
     print_error "$failure"
@@ -1335,6 +1444,10 @@ deploy_reader() (
     else
       rm -f "$COMPOSE_FILE"
     fi
+    if [[ $companion_attempted == 1 ]] &&
+       ! restore_compose_service webview "$companion_ref" "$companion_id" "$companion_running"; then
+      print_error "WebView 自动恢复未通过，请通过菜单 8 检查原部署"
+    fi
     if [[ $had_reader == 1 ]]; then
       if restore_compose_service reader "$old_ref" "$old_id" "$old_running"; then
         print_ok "已恢复原 Reader 部署和数据卷"
@@ -1344,7 +1457,11 @@ deploy_reader() (
     fi
     return 1
   fi
-  print_ok "Reader $target 运行中"
+  if [[ $desired_running == true ]]; then
+    print_ok "Reader $target 运行中"
+  else
+    print_ok "Reader $target 已同步验证配置，保持停止"
+  fi
 )
 
 prepare_reality_ports() {
@@ -1376,10 +1493,14 @@ configure_reality_ingress() {
   restart_caddy
 }
 
-# deploy_reader keeps its image and Compose backup until this step returns.
-finish_reality_reinstall() (
+# Keep the previous ingress files and service state until configuration succeeds.
+with_ingress_rollback() (
   local snapshot file service i restored=1
-  local -a files=("$MIHOMO_BIN" "$MIHOMO_CONF" "$MIHOMO_SERVICE" "$CADDY_BIN" "$CADDY_CONF" "$CADDY_SERVICE")
+  local -a files=("$MIHOMO_BIN" "$MIHOMO_CONF" "$MIHOMO_SERVICE") services=(mihomo)
+  if [[ ${MODE:-} != ss ]]; then
+    files+=("$CADDY_BIN" "$CADDY_CONF" "$CADDY_SERVICE")
+    services+=(caddy)
+  fi
   local -A active enabled
   snapshot=$(mktemp -d "$STATE_DIR/.ingress-previous.XXXXXX") || return 1
   trap '[[ -z $snapshot ]] || rm -rf "$snapshot"' EXIT
@@ -1389,18 +1510,18 @@ finish_reality_reinstall() (
       cp -a "$file" "$snapshot/$i" || return 1
     fi
   done
-  for service in mihomo caddy; do
+  for service in "${services[@]}"; do
     if systemctl is-active --quiet "$service"; then active[$service]=1; fi
     enabled[$service]=$(systemctl is-enabled "$service" 2>/dev/null) || :
   done
 
-  if prepare_reality_ports && configure_reality_ingress preserve-package && save_info; then
+  if "$@"; then
     return 0
   fi
 
   # Stop partially configured services before restoring their units, binaries and config.
-  for service in caddy mihomo; do
-    systemctl stop "$service" >/dev/null 2>&1 || :
+  for ((i=${#services[@]}-1; i>=0; i--)); do
+    systemctl stop "${services[$i]}" >/dev/null 2>&1 || :
   done
   for i in "${!files[@]}"; do
     file=${files[$i]}
@@ -1411,8 +1532,8 @@ finish_reality_reinstall() (
     fi
   done
   systemctl daemon-reload || restored=0
-  for service in mihomo caddy; do
-    case "${enabled[$service]}" in
+  for service in "${services[@]}"; do
+    case "${enabled[$service]:-}" in
       enabled) systemctl enable "$service" >/dev/null 2>&1 || restored=0 ;;
       enabled-runtime)
         systemctl disable "$service" >/dev/null 2>&1 &&
@@ -1426,13 +1547,29 @@ finish_reality_reinstall() (
     fi
   done
   if [[ $restored == 1 ]]; then
-    print_ok "已恢复原 Mihomo 和 Caddy 配置与运行状态"
+    print_ok "已恢复原入口配置与服务运行状态"
   else
     print_error "入口自动恢复失败，原文件备份保存在 $snapshot"
     snapshot=""
   fi
   return 1
 )
+
+reconfigure_reality() {
+  prepare_reality_ports && configure_reality_ingress preserve-package && save_info
+}
+
+finish_reality_reinstall() {
+  with_ingress_rollback reconfigure_reality
+}
+
+configure_new_reality() {
+  configure_reality_ingress && save_info
+}
+
+finish_reality_install() {
+  with_ingress_rollback configure_new_reality
+}
 
 # ─── 1. 安装 ───
 install_all() {
@@ -1469,13 +1606,14 @@ install_all() {
     install_docker || exit 1
     # 关闭防火墙后重启 Docker，让它重新生成自己的 nftables 规则。
     systemctl restart docker >/dev/null 2>&1
-    deploy_reader "$READER_VERSION" || exit 1
-    configure_reality_ingress || exit 1
-    save_info || exit 1
+    deploy_reader "$READER_VERSION" fresh || exit 1
   fi
 
-  wait_for_cert || :
-  print_ok "安装完成"
+  if wait_for_cert; then
+    print_ok "安装完成，HTTPS 已就绪"
+  else
+    print_warn "服务已安装，HTTPS 尚未就绪"
+  fi
   show_info
   if [[ $PORT -eq 443 ]]; then
     echo -e "Reader：${Blue}https://${DOMAIN}${Font}"
@@ -1505,21 +1643,21 @@ install_ss() {
   [[ -n ${SS_PASSWORD:-} ]] || SS_PASSWORD=$(new_ss_password)
   MODE=ss
 
+  mkdir -p "$STATE_DIR" || return 1
+  with_ingress_rollback configure_ss_ingress || return 1
+
+  print_ok "安装完成"
+  show_info
+}
+
+configure_ss_ingress() {
   systemctl stop mihomo >/dev/null 2>&1
   port_exist_check "$PORT"
 
   disable_firewall
   # Shadowsocks 2022 会校验时间，服务器时间要准
-  configure_chrony || exit 1
-
-  install_mihomo || exit 1
-  write_mihomo_service || exit 1
-  write_mihomo_config || exit 1
-  restart_mihomo || exit 1
-  save_info || exit 1
-
-  print_ok "安装完成"
-  show_info
+  configure_chrony && install_mihomo && write_mihomo_service &&
+    write_mihomo_config && restart_mihomo && save_info
 }
 
 # ─── 4-5. 修改配置 ───
@@ -1578,16 +1716,22 @@ modify_port() {
     print_ok "端口没有变化"
     return 0
   fi
+  with_ingress_rollback configure_ingress_port || return 1
+  show_info
+}
+
+configure_ingress_port() {
   port_exist_check "$PORT"
   apply_config_change port "$PORT" || return 1
-  save_info
-  restart_mihomo || return 1
-  # 80 端口跳转的地址里带着 Reality 端口，跟着改
+  # 先验证两份新配置，再重启服务并写入连接信息。
   if [[ $MODE != ss ]]; then
     write_caddy_config || return 1
+  fi
+  restart_mihomo || return 1
+  if [[ $MODE != ss ]]; then
     restart_caddy || return 1
   fi
-  show_info
+  save_info
 }
 
 # ─── 7. 服务状态 ───
@@ -1675,15 +1819,82 @@ show_status() {
   echo -e "时间同步：$(service_state chrony) $(time_sync_state)"
   echo -e "当前时间：$(now_time)"
   if [[ $mode == reality ]] && load_info >/dev/null 2>&1; then
-    if cert_exists; then
-      echo -e "SSL 证书：${Green}已申请${Font} $DOMAIN"
-    else
-      echo -e "SSL 证书：${Red}未申请${Font} $DOMAIN"
-    fi
+    caddy_certificate_status
   fi
   echo -e "Linux 内核：$(uname -r)"
   echo -e "拥塞控制：$(congestion_state)"
   echo
+}
+
+# Diagnose using only the service's loopback endpoints and a controlled page.
+webview_chromium_probe() {
+  timeout --kill-after=2s 12s docker exec -i "$1" node >/dev/null 2>&1 <<'NODE'
+const http = require("node:http");
+const { once } = require("node:events");
+const marker = "mihomo-next-local-render-probe";
+const fixture = http.createServer((req, res) => {
+  res.writeHead(200, { "content-type": "text/html" });
+  res.end('<main></main><script>document.querySelector("main").textContent = "' + marker + '";</script>');
+});
+async function check() {
+  fixture.listen(0, "127.0.0.1");
+  await once(fixture, "listening");
+  const result = await fetch("http://127.0.0.1:8050/render.html", {
+    method: "POST",
+    body: JSON.stringify({ url: "http://127.0.0.1:" + fixture.address().port + "/" }),
+    signal: AbortSignal.timeout(9500),
+  });
+  if (!result.ok || !(await result.text()).includes("<main>" + marker + "</main>")) {
+    process.exitCode = 1;
+  }
+}
+check().catch(() => { process.exitCode = 1; }).finally(() => {
+  fixture.closeAllConnections();
+  fixture.close();
+});
+NODE
+}
+
+reader_deployment_diagnostics() {
+  local webview state
+  load_info && require_reality || return 1
+  if reader_http_ready "http://127.0.0.1:$READER_PORT/"; then
+    print_ok "Reader 本机 HTTP 可用"
+  else
+    print_warn "Reader 本机 HTTP 未就绪"
+  fi
+  caddy_certificate_status
+  if ! webview=$(webview_container); then
+    print_warn "未找到唯一的 WebView 容器，请检查菜单 8 的安装状态"
+    return 0
+  fi
+  state=$(timeout 4s docker inspect -f '{{.State.Running}}' "$webview" 2>/dev/null) || state=unknown
+  if [[ $state == false ]]; then
+    print_warn "WebView 当前已停止"
+    return 0
+  fi
+  if [[ $state != true ]] || ! timeout 4s docker exec "$webview" node -e '
+    fetch("http://127.0.0.1:8050/health", {signal: AbortSignal.timeout(2500)})
+      .then(response => { if (!response.ok) process.exitCode = 1 })
+      .catch(() => { process.exitCode = 1 })
+  ' >/dev/null 2>&1; then
+    print_warn "WebView 服务 HTTP 未就绪"
+    return 0
+  fi
+  print_ok "WebView 服务 HTTP 可用"
+  if webview_chromium_probe "$webview"; then
+    print_ok "WebView Chromium 已渲染本机测试页"
+  else
+    print_warn "WebView HTTP 可用，但 Chromium 测试页渲染失败或超过诊断时限"
+  fi
+  if compose_uses_workspace_token "$COMPOSE_FILE"; then
+    check_workspace_token_file && check_workspace_effective_config "$COMPOSE_FILE" || return 1
+    if webview_workspace_runtime_matches reader-next && webview_workspace_runtime_matches "$webview"; then
+      print_ok "Reader 和 WebView 容器的验证配置一致"
+    else
+      print_warn "运行容器的验证配置待同步，请通过菜单 8 选择当前 WebView 版本重跑"
+    fi
+  fi
 }
 
 # ─── 9-10. 更新 ───
@@ -1776,7 +1987,7 @@ webview_attachment_network() {
   local file=$1
   (
     set -o pipefail
-    compose_file "$file" config | awk '
+    compose_file "$file" config 2>/dev/null | awk '
       { sub(/\r$/, "") }
       /^[^[:space:]#]/ { root = $1; service = field = network = "" }
       /^  [^[:space:]#]/ {
@@ -1947,8 +2158,8 @@ update_webview() (
   local reader_ref reader_id reader_running label first=0 reader_attempted=0
   local new_service=0 network_model network
   local next="" previous="" version_file="" profile="" TEMPLATE_TMP=""
-  local out failure="" latest=0 restored=1
-  local workspace_token="" workspace_config reconfigure_reader=0
+  local failure="" latest=0 restored=1
+  local workspace_token="" reconfigure_reader=0 reconfigure_webview=0 webview_attempted=0 desired_running=true
 
   load_info || return 1
   require_reality || return 1
@@ -2036,8 +2247,11 @@ update_webview() (
   fi
   cp -p "$COMPOSE_FILE" "$previous" && chmod --reference="$COMPOSE_FILE" "$next" &&
     printf '%s\n' "$target" >"$version_file" || return 1
-  if webview_supports_workspace "$target" && ! workspace_token=$(ensure_webview_workspace_token); then
-    print_error "无法生成或读取 WebView 工作区验证密钥"
+  if compose_uses_workspace_token "$COMPOSE_FILE"; then
+    check_workspace_token_file || return 1
+    workspace_token=existing
+  elif webview_supports_workspace "$target" && ! workspace_token=$(ensure_webview_workspace_token); then
+    print_error "无法生成或读取 WebView 工作区验证密钥，请检查托管文件及目录权限"
     return 1
   fi
   if [[ $first == 1 ]]; then
@@ -2057,45 +2271,49 @@ update_webview() (
       print_error "Reader 和 WebView 需要共享本项目的 Compose 网络，且 WebView 不能发布主机端口"
       return 1
     fi
-  elif ! compose_file "$next" config -q; then
+  elif ! compose_file "$next" config -q >/dev/null 2>&1; then
     print_error "Docker Compose 配置校验失败"
     return 1
   fi
 
   if [[ -n $workspace_token ]]; then
-    if ! workspace_config=$(stage_webview_workspace_env "$next"); then
+    if ! stage_webview_workspace_env "$next" >/dev/null; then
       print_error "无法配置 WebView 工作区验证，请检查验证密钥文件和 Compose 配置"
       return 1
     fi
-    if ! webview_workspace_env_matches "$next"; then
-      print_error "Reader 和 WebView 未读取同一份验证密钥，请检查 Compose 中是否有覆盖 WEBVIEW_INTERACTIVE_TOKEN 的设置"
+    check_workspace_effective_config "$next" || return 1
+    if ! reader_owned ||
+       ! details=$(docker inspect -f '{{.Config.Image}} {{.Image}} {{.State.Running}}' reader-next 2>/dev/null); then
+      print_error "无法确认 Reader 容器归属，请通过菜单 8 更新 Reader 后再同步验证配置"
       return 1
     fi
-    if [[ $workspace_config == changed || $workspace_token == created ]]; then
-      reconfigure_reader=1
-      if [[ $first == 0 ]] && docker inspect reader-next >/dev/null 2>&1; then
-        if ! reader_owned ||
-           ! details=$(docker inspect -f '{{.Config.Image}} {{.Image}} {{.State.Running}}' reader-next); then
-          print_error "无法确认 Reader 容器归属，无法同步验证配置"
-          return 1
-        fi
-        read -r reader_ref reader_id reader_running <<<"$details"
-      fi
+    read -r reader_ref reader_id reader_running <<<"$details"
+    webview_workspace_runtime_matches reader-next || reconfigure_reader=1
+    if [[ $first == 0 ]] && ! webview_workspace_runtime_matches "$webview"; then
+      reconfigure_webview=1
     fi
   fi
 
-  print_info "下载 WebView 镜像 $ref"
-  if ! docker pull "$ref"; then
-    print_error "WebView 镜像拉取失败：$ref"
-    return 1
+  if [[ $first == 0 && $ref == "$old_ref" && ( $reconfigure_reader == 1 || $reconfigure_webview == 1 ) ]]; then
+    image_id=$old_id
+    use_installed_image "$ref" "$image_id" || { print_error "无法保留当前 WebView 镜像"; return 1; }
+  else
+    print_info "下载 WebView 镜像 $ref"
+    if ! docker pull "$ref"; then
+      print_error "WebView 镜像拉取失败：$ref"
+      return 1
+    fi
+    if ! image_id=$(docker image inspect -f '{{.Id}}' "$ref"); then
+      [[ $ref != "$old_ref" ]] || docker image tag "$old_id" "$old_ref"
+      print_error "无法读取 WebView 镜像：$ref"
+      return 1
+    fi
   fi
-  if ! image_id=$(docker image inspect -f '{{.Id}}' "$ref"); then
-    [[ $ref != "$old_ref" ]] || docker image tag "$old_id" "$old_ref"
-    print_error "无法读取 WebView 镜像：$ref"
-    return 1
+  if [[ $first == 0 && $ref == "$old_ref" && $image_id == "$old_id" && $old_running == false ]]; then
+    desired_running=false
   fi
-  if [[ $reconfigure_reader == 0 && $ref == "$old_ref" && $image_id == "$old_id" ]] &&
-     reader_service_ready webview "$ref" "$image_id"; then
+  if [[ $reconfigure_reader == 0 && $reconfigure_webview == 0 && $ref == "$old_ref" && $image_id == "$old_id" ]] &&
+     { [[ $desired_running == false ]] || reader_service_ready webview "$ref" "$image_id"; }; then
     if ! mv -fT "$version_file" "$STATE_DIR/webview-version"; then
       print_error "保存 WebView 版本失败"
       return 1
@@ -2113,23 +2331,26 @@ update_webview() (
     print_error "无法替换 WebView Compose 配置"
     return 1
   fi
-  if ! out=$(compose up -d --no-deps webview 2>&1); then
-    printf '%s\n' "$out" | tail -n 8 >&2
-    failure="WebView 启动失败"
-  elif ! reader_service_ready webview "$ref" "$image_id"; then
-    failure="WebView $target 未通过健康检查"
-  elif [[ $first == 1 || ( $reconfigure_reader == 1 && -n ${reader_id:-} ) ]]; then
-    # Reuse the actual installed Reader image even if its tag moved.
-    if [[ $(docker image inspect -f '{{.Id}}' "$reader_ref" 2>/dev/null) != "$reader_id" ]] &&
-       ! docker image tag "$reader_id" "$reader_ref"; then
+  if [[ $first == 1 || $reconfigure_webview == 1 || $ref != "$old_ref" || $image_id != "$old_id" ]] ||
+     { [[ $desired_running == true ]] && ! reader_service_ready webview "$ref" "$image_id"; }; then
+    webview_attempted=1
+    if ! apply_compose_service webview "$ref" "$image_id" "$desired_running" "$reconfigure_webview"; then
+      failure="WebView 启动或健康检查失败，请通过菜单 8 的部署诊断检查服务"
+    fi
+  fi
+  if [[ -z $failure && -n $workspace_token ]] &&
+     { ! webview=$(webview_container) || ! webview_workspace_runtime_matches "$webview"; }; then
+    failure="WebView 容器的验证配置未同步"
+  fi
+  if [[ -z $failure ]] && [[ $first == 1 || $reconfigure_reader == 1 ]]; then
+    if ! use_installed_image "$reader_ref" "$reader_id"; then
       failure="无法保留当前 Reader 镜像"
     else
       reader_attempted=1
-      if [[ $first == 0 && $reader_running == false ]]; then
-        restore_compose_service reader "$reader_ref" "$reader_id" "$reader_running" ||
-          failure="Reader 验证配置无法同步"
-      elif ! compose up -d --no-deps reader || ! reader_service_ready reader "$reader_ref" "$reader_id"; then
-        failure="Reader 连接 WebView 后未能启动"
+      if ! apply_compose_service reader "$reader_ref" "$reader_id" "$reader_running" "$reconfigure_reader"; then
+        failure="Reader 连接 WebView 后未能就绪"
+      elif [[ -n $workspace_token ]] && ! webview_workspace_runtime_matches reader-next; then
+        failure="Reader 容器的验证配置未同步"
       fi
     fi
   fi
@@ -2152,7 +2373,8 @@ update_webview() (
     if [[ $reader_attempted == 1 ]] && ! restore_compose_service reader "$reader_ref" "$reader_id" "$reader_running"; then
       restored=0
     fi
-    if [[ $first == 0 ]] && ! restore_compose_service webview "$old_ref" "$old_id" "$old_running"; then
+    if [[ $first == 0 && $webview_attempted == 1 ]] &&
+       ! restore_compose_service webview "$old_ref" "$old_id" "$old_running"; then
       restored=0
     fi
     if [[ $restored == 1 ]]; then
@@ -2166,6 +2388,8 @@ update_webview() (
   workspace_token=""
   if [[ $first == 1 ]]; then
     print_ok "WebView $target 已安装"
+  elif [[ $ref == "$old_ref" && $image_id == "$old_id" && ( $reconfigure_reader == 1 || $reconfigure_webview == 1 ) ]]; then
+    print_ok "WebView $target 的验证配置已同步"
   else
     print_ok "WebView 已从 $old_version 更新到 $target"
   fi
@@ -2502,11 +2726,13 @@ menu() {
       echo "Reader 管理"
       echo -e "${Green}1.${Font} 更新 / 指定版本 Reader"
       echo -e "${Green}2.${Font} 安装 / 更新 / 指定版本 WebView"
+      echo -e "${Green}3.${Font} 部署诊断（本机）"
       echo -e "${Green}0.${Font} 返回主菜单"
       read -rp "请输入数字：" menu_num || return 0
       case "$menu_num" in
         1) update_reader ;;
         2) update_webview ;;
+        3) reader_deployment_diagnostics ;;
         0) continue ;;
         *) print_error "请输入正确的数字" ;;
       esac

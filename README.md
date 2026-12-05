@@ -51,6 +51,7 @@ Reader 管理（8）
 ```
 1. 更新 / 指定版本 Reader
 2. 安装 / 更新 / 指定版本 WebView
+3. 部署诊断（本机）
 0. 返回主菜单
 ```
 
@@ -76,6 +77,14 @@ Reader Next 1.2.4 与 WebView Next 1.1.0 起支持书源工作区的「验证调
 - 默认只能注册 1 个账号，注册之后别人就无法再注册
 - 用户名至少 5 位，只能用小写字母和数字；密码至少 8 位
 - 必须登录才能使用
+
+### 部署恢复与诊断
+
+- 菜单 8 → 3 检查 Reader 本机 HTTP、Caddy 证书与本机 HTTPS、WebView 服务 HTTP 和 Chromium 渲染。渲染检查只在 WebView 容器内访问临时本机页面，输出只含各阶段状态。诊断不改变日志设置，也不显示密钥、容器环境或配置内容。
+- 菜单 8 → 2 可输入当前已安装的 WebView 版本，同步已有服务的运行配置。脚本复用同版本已安装镜像和有效的托管密钥，匹配的容器无需重建，已停止且保持原镜像的容器会保留停止状态。
+- 如果提示托管密钥缺失或无效，先恢复原 `/etc/mihomo-next/webview-verification.env`，设为 root 所有且权限 `600`。文件只包含一行 `WEBVIEW_INTERACTIVE_TOKEN`，值为 64 位小写十六进制。核对 Compose 中的环境覆盖项，再通过菜单 8 → 2 重跑。请勿把密钥、完整 `docker inspect` 或 `docker compose config` 输出贴到问题报告。
+- Reader 继续使用原有数据卷，WebView 停止时仍能使用 Reader 和无需 WebView 的书源。如果 TLS 尚未就绪，检查域名是否指向服务器、外网能否访问 80 端口，以及选择的 HTTPS 外部端口是否正确。HTTP 只为已配置域名跳转，证书申请和续期仍由 Caddy 管理。
+- WebView 的 `RENDER_TIMEOUT_MS` 和 Reader 的 `REQUEST_TIMEOUT_SECS` 默认分别为 15000 毫秒和 15 秒。自行调整两者时，应让 Reader 的请求时限覆盖 WebView 的渲染时限以及请求传输时间。新设置需要重新创建对应容器后才会生效。
 
 Reader 的更多用法和设置见 [reader-next](https://github.com/1432433gg/reader-next)。
 

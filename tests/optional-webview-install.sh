@@ -46,11 +46,24 @@ prepare_reality_ports() { :; }
 disable_firewall() { :; }
 configure_reality_ingress() { :; }
 finish_reality_reinstall() { :; }
+finish_reality_install() { configure_reality_ingress && save_info; }
 wait_for_cert() { :; }
 show_info() { :; }
 systemctl() { :; }
 flock() { [[ "$*" == '-x 9' ]]; }
 sleep() { :; }
+timeout() {
+  [[ $1 != --kill-after=* ]] || shift
+  shift
+  "$@"
+}
+reader_http_ready() {
+  local failed
+  if [[ -f $STATE_DIR/fail-reader-http-ref ]]; then
+    read -r failed <"$STATE_DIR/fail-reader-http-ref"
+    ! has "$failed " "$STATE_DIR/reader.container"
+  fi
+}
 save_info() { printf '%s\n' "$READER_VERSION" >"$INFO_FILE"; }
 load_info() { MODE=$fixture_mode; [[ -f $INFO_FILE ]]; }
 installed_mode() { printf '%s\n' "$fixture_mode"; }
@@ -94,6 +107,14 @@ docker() {
       fi
       ;;
     info) echo '["name=seccomp,profile=builtin"]' ;;
+    exec)
+      if [[ $2 == -i ]]; then
+        cat >/dev/null
+        [[ ! -e $STATE_DIR/fail-render ]] || { echo fixture-private-diagnostic; return 1; }
+      else
+        [[ ! -e $STATE_DIR/fail-http ]] || { echo fixture-private-diagnostic; return 1; }
+      fi
+      ;;
     ps)
       if [[ -f $STATE_DIR/webview.container ]]; then echo 'webview-id False'; fi
       ;;
@@ -116,6 +137,7 @@ docker() {
           fi
           echo "$health"
           ;;
+        *Config.Env*) if [[ -f $STATE_DIR/$service.token ]]; then sed 's/^.*$/"&"/' "$STATE_DIR/$service.token"; fi ;;
         *Image*State.Running*) echo "$ref $id $running" ;;
         '{{.Config.Image}} {{.Image}}') echo "$ref $id" ;;
         '{{.Config.Image}}') echo "$ref" ;;
@@ -147,14 +169,21 @@ mock_compose() {
         "$validator" -p reader-next -f "$cli_path" "$@" 2>>"$calls"
       elif [[ $# == 1 ]]; then
         if [[ -f $token_env ]] && has webview-verification.env "$file"; then
-          sed -n -E '/^services:|^  (reader|webview):/p' "$file" | awk '
-            NR == FNR { sub(/^[^=]+=/, ""); token = $0; next }
-            { print }
-            /^  (reader|webview):/ {
-              print "    environment:"
-              print "      WEBVIEW_INTERACTIVE_TOKEN: " token
+          awk '
+            function finish() {
+              if (service != "") {
+                print "    environment:"
+                print "      WEBVIEW_INTERACTIVE_TOKEN: " value
+              }
+              service = ""
             }
-          ' "$token_env" -
+            NR == FNR { sub(/^[^=]+=/, ""); token = $0; next }
+            /^services:/ { print; next }
+            /^  (reader|webview):/ { finish(); print; service = $1; value = token; next }
+            /^      WEBVIEW_INTERACTIVE_TOKEN:/ { value = $2 }
+            /^[^[:space:]#]/ { finish() }
+            END { finish() }
+          ' "$token_env" "$file"
         else
           cat "$file"
         fi
@@ -164,7 +193,11 @@ mock_compose() {
       ;;
     up)
       echo "compose $*" >>"$calls"
-      [[ $* == "up -d --no-deps $service" || $* == "up --no-start --no-deps $service" ]] || return 1
+      case "$*" in
+        "up -d --no-deps $service"|"up --no-start --no-deps $service"|\
+        "up -d --no-deps --force-recreate $service"|"up --no-start --no-deps --force-recreate $service") ;;
+        *) return 1 ;;
+      esac
       [[ $service == reader || $service == webview ]] || return 1
       ref=$(awk -v service="$service" '
         /^  [^ ]/ { selected = ($1 == service ":") }
@@ -192,13 +225,18 @@ mock_compose() {
         health=unhealthy
       fi
       printf '%s %s %s %s %s\n' "$ref" "$id" "$running" "$health" "$generation" >"$STATE_DIR/$service.container"
+      if [[ -f $token_env ]] && resolved_service "$service" "$file" | grep -q 'webview-verification.env'; then
+        cp "$token_env" "$STATE_DIR/$service.token"
+      else
+        rm -f "$STATE_DIR/$service.token"
+      fi
       ;;
     ps)
       if [[ -f $STATE_DIR/$service.container ]]; then echo "$service-id"; fi
       ;;
     stop)
       echo "compose $*" >>"$calls"
-      sed -i 's/ true [^ ]* / false exited /' "$STATE_DIR/$service.container"
+      sed -Ei 's/ (true|false) [^ ]* / false exited /' "$STATE_DIR/$service.container"
       ;;
     rm)
       echo "compose $*" >>"$calls"
@@ -374,20 +412,84 @@ for entry in plugin standalone; do
   expect grep -Eq '^WEBVIEW_INTERACTIVE_TOKEN=[0-9a-f]{64}$' "$STATE_DIR/webview-verification.env"
   printf 'PASS %s first compatible WebView install with a flow-style Reader env file\n' "$entry"
 
-  if [[ -n $validator ]]; then
-    reset workspace-override
-    install_reader latest
-    install_webview
-    sed -i '/^  webview:$/a\    environment:\n      WEBVIEW_INTERACTIVE_TOKEN: "fixture-overrides-the-shared-secret"' "$COMPOSE_FILE"
-    snapshot
-    clear_calls
-    run_fail $'8\n2\n1.1.0'
-    config_unchanged
-    expect has '未读取同一份验证密钥' "$STATE_DIR/menu.log"
-    reject test -e "$STATE_DIR/webview-verification.env"
-    no_webview_actions
-    printf 'PASS %s preserves existing containers when a Compose entry overrides the shared token\n' "$entry"
-  fi
+  reset stale-runtime
+  install_reader 1.2.1
+  run_ok $'8\n2\n1.1.1'
+  token_file=$STATE_DIR/webview-verification.env
+  cp "$token_file" "$STATE_DIR/saved-token"
+  printf 'WEBVIEW_INTERACTIVE_TOKEN=stale-fixture\n' >"$STATE_DIR/reader.token"
+  rm "$STATE_DIR/webview.token"
+  sed -i 's/ true healthy / false exited /' "$STATE_DIR/webview.container"
+  snapshot
+  clear_calls
+  run_ok $'8\n2\n1.1.1'
+  config_unchanged
+  expect cmp -s "$token_file" "$STATE_DIR/saved-token"
+  expect cmp -s "$token_file" "$STATE_DIR/reader.token"
+  expect cmp -s "$token_file" "$STATE_DIR/webview.token"
+  expect has 'compose up --no-start --no-deps --force-recreate webview' "$calls"
+  expect has 'compose up -d --no-deps --force-recreate reader' "$calls"
+  expect has ' false exited ' "$STATE_DIR/webview.container"
+  reject grep -q '^pull ' "$calls"
+  reject has 'stale-fixture' "$STATE_DIR/menu.log"
+  reject grep -qFf "$token_file" "$STATE_DIR/menu.log" "$calls"
+  data_intact
+  clear_calls
+  run_ok $'8\n2\n1.1.1'
+  reject grep -q '^compose up ' "$calls"
+  expect has ' false exited ' "$STATE_DIR/webview.container"
+  printf 'PASS %s repairs stale same-image runtime settings and keeps a deliberately stopped WebView stopped\n' "$entry"
+
+  clear_calls
+  rm "$token_file"
+  run_fail $'8\n1\n1.2.1'
+  expect has '托管验证密钥文件缺失或无效' "$STATE_DIR/menu.log"
+  run_fail $'8\n2\n1.1.1'
+  expect has '托管验证密钥文件缺失或无效' "$STATE_DIR/menu.log"
+  config_unchanged
+  reject grep -Eq '^(pull |compose (up|stop|rm))' "$calls"
+  printf 'secret-corrupt-fixture\n' >"$token_file"
+  run_fail $'8\n2\n1.1.1'
+  reject has 'secret-corrupt-fixture' "$STATE_DIR/menu.log"
+  reject grep -Eq '^(pull |compose (up|stop|rm))' "$calls"
+  cp "$STATE_DIR/saved-token" "$token_file"
+  printf 'PASS %s missing and invalid managed token fail before image or container changes\n' "$entry"
+
+  printf 'WEBVIEW_INTERACTIVE_TOKEN=stale-companion\n' >"$STATE_DIR/webview.token"
+  clear_calls
+  run_ok $'8\n1\n1.2.1'
+  expect has 'compose up --no-start --no-deps --force-recreate webview' "$calls"
+  reject grep -q '^pull ' "$calls"
+  expect cmp -s "$token_file" "$STATE_DIR/webview.token"
+  expect has ' false exited ' "$STATE_DIR/webview.container"
+  data_intact
+
+  sed -i 's/ false exited / true healthy /' "$STATE_DIR/webview.container"
+  touch "$STATE_DIR/fail-render"
+  run_ok $'8\n3'
+  expect has 'Reader 本机 HTTP 可用' "$STATE_DIR/menu.log"
+  expect has 'WebView 服务 HTTP 可用' "$STATE_DIR/menu.log"
+  expect has 'Chromium 测试页渲染失败' "$STATE_DIR/menu.log"
+  reject has 'fixture-private-diagnostic' "$STATE_DIR/menu.log"
+  reject grep -qFf "$token_file" "$STATE_DIR/menu.log" "$calls"
+  rm "$STATE_DIR/fail-render"
+  run_ok $'8\n3'
+  expect has 'Chromium 已渲染本机测试页' "$STATE_DIR/menu.log"
+  printf 'PASS %s Reader update repairs the companion and diagnostics separate HTTP from Chromium\n' "$entry"
+
+  reset workspace-override
+  install_reader latest
+  install_webview
+  sed -i '/^  webview:$/a\    environment:\n      WEBVIEW_INTERACTIVE_TOKEN: "fixture-overrides-the-shared-secret"' "$COMPOSE_FILE"
+  snapshot
+  clear_calls
+  run_fail $'8\n2\n1.1.0'
+  config_unchanged
+  expect has '未读取同一份验证密钥' "$STATE_DIR/menu.log"
+  reject test -e "$STATE_DIR/webview-verification.env"
+  no_webview_actions
+  printf 'PASS %s preserves existing containers when a Compose entry overrides the shared token\n' "$entry"
+
 
   if [[ -n $validator ]]; then
     reset explicit-network
@@ -552,6 +654,18 @@ for entry in plugin standalone; do
   done
   data_intact
   printf 'PASS %s AC-05 invalid/missing tag, first-install startup and health failures, Reader rollback, running and stopped WebView rollback\n' "$entry"
+
+  reset reader-http-readiness
+  install_reader 1.2.1
+  snapshot
+  printf '%s:1.2.5\n' "$READER_IMAGE" >"$STATE_DIR/fail-reader-http-ref"
+  run_fail $'8\n1\n1.2.5'
+  config_unchanged
+  expect has "$READER_IMAGE:1.2.1" "$STATE_DIR/reader.container"
+  expect has 'Reader 启动或健康检查失败' "$STATE_DIR/menu.log"
+  expect has '1.2.1' "$INFO_FILE"
+  data_intact
+  printf 'PASS %s running Reader with no HTTP response rolls back image, Compose and version metadata\n' "$entry"
 
   reset config-validation
   install_reader 1.2.1
