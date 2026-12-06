@@ -78,12 +78,9 @@ grep -Fq '"status_code": 404' "$CADDY_CONF"
 for port in 80 9443 8443 8080; do grep -Fq -- "-iTCP:$port -sTCP:LISTEN" "$FIXTURE_CALLS"; done
 for service in nftables ufw; do grep -Fq "systemctl disable $service" "$FIXTURE_CALLS"; done
 
-caddy_certificate_status >"$STATE_DIR/pending"
-grep -Fq '正在等待有效证书' "$STATE_DIR/pending"
+if caddy_https_ready; then exit 1; fi
 touch "$STATE_DIR/cert-issued"
-caddy_certificate_status >"$STATE_DIR/not-ready"
-grep -Fq 'HTTPS 握手或 Reader 路由尚未就绪' "$STATE_DIR/not-ready"
-FIXTURE_ROUTE_STATUS=200 caddy_certificate_status >"$STATE_DIR/ready"
+FIXTURE_ROUTE_STATUS=200 wait_for_cert >"$STATE_DIR/ready"
 grep -Fq '本机 HTTPS 和 Reader 路由已就绪' "$STATE_DIR/ready"
 
 cp "$MIHOMO_CONF" "$root/original-mihomo"
@@ -99,7 +96,7 @@ test -f "$STATE_DIR/caddy.active"
 ! grep -Fq fixture-private-diagnostic "$STATE_DIR/failure"
 write_caddy_config
 grep -Fq "https://$DOMAIN{http.request.uri}" "$CADDY_CONF"
-echo 'PASS Reality ports and firewall calls, configured-host redirect, TLS phases, Caddy validation rollback'
+echo 'PASS Reality ports and firewall calls, configured-host redirect, TLS readiness, Caddy validation rollback'
 
 MODE=ss
 PORT=23456

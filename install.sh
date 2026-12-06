@@ -969,18 +969,6 @@ caddy_https_ready() {
   reader_http_ready --resolve "$DOMAIN:$CADDY_TLS_PORT:127.0.0.1" "https://$DOMAIN:$CADDY_TLS_PORT/"
 }
 
-caddy_certificate_status() {
-  if ! systemctl is-active --quiet caddy; then
-    print_warn "Caddy 未运行，HTTPS 尚未验证"
-  elif ! cert_exists; then
-    print_warn "Caddy 已运行，正在等待有效证书"
-  elif ! caddy_https_ready; then
-    print_warn "已找到证书，HTTPS 握手或 Reader 路由尚未就绪"
-  else
-    print_ok "本机 HTTPS 和 Reader 路由已就绪"
-  fi
-}
-
 wait_for_cert() {
   local deadline=$((SECONDS + 85))
   print_info "等待 Caddy 证书和本机 HTTPS（最多 90 秒）"
@@ -1824,9 +1812,6 @@ show_status() {
   fi
   echo -e "时间同步：$(service_state chrony) $(time_sync_state)"
   echo -e "当前时间：$(now_time)"
-  if [[ $mode == reality ]] && load_info >/dev/null 2>&1; then
-    caddy_certificate_status
-  fi
   echo -e "Linux 内核：$(uname -r)"
   echo -e "拥塞控制：$(congestion_state)"
   echo
