@@ -952,11 +952,7 @@ restart_caddy() {
 }
 
 cert_exists() {
-  local cert
-  for cert in "$CADDY_DATA"/certificates/*/"$DOMAIN/$DOMAIN.crt"; do
-    [[ -f $cert ]] && openssl x509 -checkend 0 -noout -in "$cert" >/dev/null 2>&1 && return 0
-  done
-  return 1
+  compgen -G "$CADDY_DATA/certificates/*/$DOMAIN/$DOMAIN.crt" >/dev/null
 }
 
 reader_http_ready() {
@@ -965,21 +961,16 @@ reader_http_ready() {
   [[ $status =~ ^(2[0-9][0-9]|3[0-9][0-9]|401|403)$ ]]
 }
 
-caddy_https_ready() {
-  reader_http_ready --resolve "$DOMAIN:$CADDY_TLS_PORT:127.0.0.1" "https://$DOMAIN:$CADDY_TLS_PORT/"
-}
-
 wait_for_cert() {
-  local deadline=$((SECONDS + 85))
-  print_info "等待 Caddy 证书和本机 HTTPS（最多 90 秒）"
-  while ((SECONDS < deadline)); do
-    if cert_exists && caddy_https_ready; then
-      print_ok "本机 HTTPS 和 Reader 路由已就绪"
+  print_info "等待 Caddy 申请证书（最多 90 秒）"
+  for _ in $(seq 1 45); do
+    if cert_exists; then
+      print_ok "证书已就绪"
       return 0
     fi
     sleep 2
   done
-  print_warn "本机 HTTPS 尚未就绪。请检查域名解析和公网 80 端口，Caddy 会自动重试"
+  print_warn "暂时还没拿到证书。请确认域名已解析到本机、80 端口能从外网访问，Caddy 会自动重试"
   return 1
 }
 
@@ -1603,11 +1594,8 @@ install_all() {
     deploy_reader "$READER_VERSION" fresh || exit 1
   fi
 
-  if wait_for_cert; then
-    print_ok "安装完成，本机 HTTPS 和 Reader 路由已就绪"
-  else
-    print_warn "服务已安装，HTTPS 尚未就绪"
-  fi
+  wait_for_cert || :
+  print_ok "安装完成"
   show_info
   if [[ $PORT -eq 443 ]]; then
     echo -e "Reader：${Blue}https://${DOMAIN}${Font}"

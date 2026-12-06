@@ -60,12 +60,6 @@ systemctl() {
 }
 lsof() { printf 'lsof %s\n' "$*" >>"$FIXTURE_CALLS"; return 1; }
 reader_owned() { return 1; }
-cert_exists() { [[ -f $STATE_DIR/cert-issued ]]; }
-curl() {
-  [[ $* == *'--max-time 3'* &&
-     $* == *"--resolve $DOMAIN:$CADDY_TLS_PORT:127.0.0.1"* ]] || return 1
-  printf '%s' "${FIXTURE_ROUTE_STATUS:-502}"
-}
 
 MODE=reality
 prepare_reality_ports >"$STATE_DIR/output"
@@ -78,10 +72,14 @@ grep -Fq '"status_code": 404' "$CADDY_CONF"
 for port in 80 9443 8443 8080; do grep -Fq -- "-iTCP:$port -sTCP:LISTEN" "$FIXTURE_CALLS"; done
 for service in nftables ufw; do grep -Fq "systemctl disable $service" "$FIXTURE_CALLS"; done
 
-if caddy_https_ready; then exit 1; fi
-touch "$STATE_DIR/cert-issued"
-FIXTURE_ROUTE_STATUS=200 wait_for_cert >"$STATE_DIR/ready"
-grep -Fq '本机 HTTPS 和 Reader 路由已就绪' "$STATE_DIR/ready"
+if cert_exists; then exit 1; fi
+if wait_for_cert >"$STATE_DIR/pending"; then exit 1; fi
+grep -Fq '暂时还没拿到证书' "$STATE_DIR/pending"
+mkdir -p "$CADDY_DATA/certificates/fixture/$DOMAIN"
+touch "$CADDY_DATA/certificates/fixture/$DOMAIN/$DOMAIN.crt"
+cert_exists
+wait_for_cert >"$STATE_DIR/ready"
+grep -Fq '证书已就绪' "$STATE_DIR/ready"
 
 cp "$MIHOMO_CONF" "$root/original-mihomo"
 cp "$CADDY_CONF" "$root/original-caddy"
@@ -96,7 +94,7 @@ test -f "$STATE_DIR/caddy.active"
 ! grep -Fq fixture-private-diagnostic "$STATE_DIR/failure"
 write_caddy_config
 grep -Fq "https://$DOMAIN{http.request.uri}" "$CADDY_CONF"
-echo 'PASS Reality ports and firewall calls, configured-host redirect, TLS readiness, Caddy validation rollback'
+echo 'PASS Reality ports and firewall calls, configured-host redirect, certificate waiting, Caddy validation rollback'
 
 MODE=ss
 PORT=23456
