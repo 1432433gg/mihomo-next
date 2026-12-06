@@ -17,13 +17,6 @@ wget -N https://raw.githubusercontent.com/1432433gg/mihomo-next/main/install.sh 
 
 两种只能选一种：装了其中一种后再选另一种，脚本会提示并停止；要换请重装系统。重复安装同一种可以，会沿用原来的 UUID、密钥或密码。
 
-## v1.1.4
-
-已有 v1.1.2 或 v1.1.3 用户可运行现有脚本，选择主菜单「3. 升级脚本」。脚本更新后会自动重新打开菜单，原有部署可继续使用。首次安装可使用上方命令下载 [install.sh](https://raw.githubusercontent.com/1432433gg/mihomo-next/main/install.sh)。在仓库检出目录里运行时，脚本使用本地模板。单独下载脚本时，模板从原仓库的组件目录获取。
-
-- Reader 与 WebView 的同版本修复会保存两项服务对同一验证密钥的引用，复用符合当前配置的容器和已安装的镜像，并保留刻意停止的服务。保存版本记录失败时会恢复原配置，Reader 会继续使用原有数据卷。
-- Caddy 只对配置的域名做 HTTP 跳转，并保留所选的外部 HTTPS 端口。安装状态与本机 TLS 就绪状态分别显示。本机 HTTPS 验证覆盖 Caddy 到 Reader 的访问。公网入口、证书签发与自动续期取决于服务器的实际部署环境。
-
 ## 要求
 
 - Debian 10+ 或 Ubuntu 20.04+，amd64 / arm64，root 用户
@@ -83,13 +76,6 @@ Reader Next 1.2.4 与 WebView Next 1.1.0 起支持书源工作区的「验证调
 - 默认只能注册 1 个账号，注册之后别人就无法再注册
 - 用户名至少 5 位，只能用小写字母和数字；密码至少 8 位
 - 必须登录才能使用
-
-### 部署恢复
-
-- 菜单 8 → 2 可输入当前已安装的 WebView 版本，同步已有服务的运行配置。脚本复用同版本已安装镜像和有效的托管密钥，匹配的容器无需重建，已停止且保持原镜像的容器会保留停止状态。
-- 如果提示托管密钥缺失或无效，先恢复原 `/etc/mihomo-next/webview-verification.env`，设为 root 所有且权限 `600`。文件只包含一行 `WEBVIEW_INTERACTIVE_TOKEN`，值为 64 位小写十六进制。核对 Compose 中的环境覆盖项，再通过菜单 8 → 2 重跑。请勿把密钥、完整 `docker inspect` 或 `docker compose config` 输出贴到问题报告。
-- Reader 继续使用原有数据卷，WebView 停止时仍能使用 Reader 和无需 WebView 的书源。如果 TLS 尚未就绪，检查域名是否指向服务器、外网能否访问 80 端口，以及选择的 HTTPS 外部端口是否正确。HTTP 只为已配置域名跳转，证书申请和续期仍由 Caddy 管理。
-- WebView 的 `RENDER_TIMEOUT_MS` 和 Reader 的 `REQUEST_TIMEOUT_SECS` 默认分别为 15000 毫秒和 15 秒。自行调整两者时，应让 Reader 的请求时限覆盖 WebView 的渲染时限以及请求传输时间。新设置需要重新创建对应容器后才会生效。
 
 Reader 的更多用法和设置见 [reader-next](https://github.com/1432433gg/reader-next)。
 
