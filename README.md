@@ -69,8 +69,6 @@ Mihomo、Caddy 和 Reader 默认关闭服务日志输出。
 
 ## Reader
 
-Reader Next 1.2.4 与 WebView Next 1.1.0 起支持书源工作区的「验证调试」。通过「8. Reader 管理」→「2. 安装 / 更新 / 指定版本 WebView」安装或更新受支持的 WebView 后，脚本自动为两个容器设置同一份验证密钥。已有 WebView 可在此菜单重选当前版本补齐配置。重装 Reader 或更新 WebView 时会继续使用已保存的密钥。WebView 通过 Compose 私有网络访问。
-
 - 安装完成后打开 `https://你的域名`（端口不是 443 时要带上端口），点「注册」创建账号
 - 第一个注册的账号就是管理员
 - 默认只能注册 1 个账号，注册之后别人就无法再注册
