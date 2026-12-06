@@ -970,11 +970,7 @@ caddy_https_ready() {
 }
 
 caddy_certificate_status() {
-  local status
-  deployment_probe_command systemctl is-active --quiet caddy && status=0 || status=$?
-  if deployment_probe_timed_out "$status"; then
-    print_warn "Caddy 状态查询超时，HTTPS 尚未验证"
-  elif [[ $status != 0 ]]; then
+  if ! systemctl is-active --quiet caddy; then
     print_warn "Caddy 未运行，HTTPS 尚未验证"
   elif ! cert_exists; then
     print_warn "Caddy 已运行，正在等待有效证书"
@@ -1004,44 +1000,25 @@ compose() {
   compose_file "$COMPOSE_FILE" "$@"
 }
 
-# Only the read-only diagnostic menu sets a deadline for shared probes.
-deployment_probe_command() {
-  if [[ -n ${deployment_probe_timeout:-} ]]; then
-    timeout --kill-after=1s "$deployment_probe_timeout" "$@"
-  else
-    "$@"
-  fi
-}
-
-deployment_probe_timed_out() {
-  [[ $1 == 124 || $1 == 137 ]]
-}
-
 compose_file() {
-  local file=$1 status
+  local file=$1
   shift
-  if deployment_probe_command docker compose version >/dev/null 2>&1; then
-    deployment_probe_command docker compose -p "$COMPOSE_PROJECT" -f "$file" "$@"
+  if docker compose version >/dev/null 2>&1; then
+    docker compose -p "$COMPOSE_PROJECT" -f "$file" "$@"
   else
-    status=$?
-    if deployment_probe_timed_out "$status"; then return "$status"; fi
     # Compose 1.x reads relative seccomp paths from its working directory.
     (cd "$(dirname "$file")" &&
-      deployment_probe_command docker-compose -p "$COMPOSE_PROJECT" -f "$(basename "$file")" "$@")
+      docker-compose -p "$COMPOSE_PROJECT" -f "$(basename "$file")" "$@")
   fi
 }
 
 webview_container() {
-  local rows id status
+  local rows id
   [[ -f $COMPOSE_FILE ]] || return 1
-  rows=$(deployment_probe_command docker ps -a \
+  rows=$(docker ps -a \
     --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" \
     --filter 'label=com.docker.compose.service=webview' \
-    --format '{{.ID}} {{.Label "com.docker.compose.oneoff"}}' 2>/dev/null) || {
-    status=$?
-    if deployment_probe_timed_out "$status"; then return "$status"; fi
-    return 2
-  }
+    --format '{{.ID}} {{.Label "com.docker.compose.oneoff"}}' 2>/dev/null) || return 2
   id=$(awk 'NF && tolower($2) != "true" { print $1 }' <<<"$rows")
   [[ -n $id ]] || return 1
   [[ $id != *$'\n'* ]] || return 2
@@ -1230,28 +1207,19 @@ check_workspace_token_file() {
 }
 
 check_workspace_effective_config() {
-  local status
-  webview_workspace_env_matches "$1" && return 0
-  status=$?
-  if deployment_probe_timed_out "$status"; then
-    print_error "Docker Compose 验证配置查询超时，请检查 Docker 后重试"
-  else
+  if ! webview_workspace_env_matches "$1"; then
     print_error "Reader 和 WebView 未读取同一份验证密钥。请检查 Compose 的 env_file 和 WEBVIEW_INTERACTIVE_TOKEN 覆盖项，再从菜单 8 重试。"
+    return 1
   fi
-  return 1
 }
 
 webview_workspace_runtime_matches() (
-  local status
   set -o pipefail
-  deployment_probe_command docker inspect -f '{{range .Config.Env}}{{if eq (index (split . "=") 0) "WEBVIEW_INTERACTIVE_TOKEN"}}{{println (json .)}}{{end}}{{end}}' "$1" 2>/dev/null | awk '
+  docker inspect -f '{{range .Config.Env}}{{if eq (index (split . "=") 0) "WEBVIEW_INTERACTIVE_TOKEN"}}{{println (json .)}}{{end}}{{end}}' "$1" 2>/dev/null | awk '
     NR == FNR { expected = "\"" $0 "\""; next }
     NF { count++; matches = ($0 == expected) }
     END { exit !(count == 1 && matches) }
-  ' "$STATE_DIR/webview-verification.env" - && return 0
-  status=${PIPESTATUS[0]}
-  if deployment_probe_timed_out "$status"; then return "$status"; fi
-  return 1
+  ' "$STATE_DIR/webview-verification.env" - || return 1
 )
 
 ensure_webview_workspace_token() (
@@ -1344,7 +1312,6 @@ stage_webview_workspace_env() (
 # Compose environment entries can override env_file. Compare without printing
 # the rendered configuration or putting the secret in a command argument.
 webview_workspace_env_matches() (
-  local status
   set -o pipefail
   compose_file "$1" config 2>/dev/null | awk '
     NR == FNR { sub(/^[^=]+=/, ""); token = $0; next }
@@ -1357,10 +1324,7 @@ webview_workspace_env_matches() (
       matches[service] = (value == token)
     }
     END { exit !(matches["reader"] && matches["webview"]) }
-  ' "$STATE_DIR/webview-verification.env" - && return 0
-  status=${PIPESTATUS[0]}
-  if deployment_probe_timed_out "$status"; then return "$status"; fi
-  return 1
+  ' "$STATE_DIR/webview-verification.env" - || return 1
 )
 
 # Stage next to the live file so Compose resolves the same relative paths.
@@ -1451,7 +1415,7 @@ deploy_reader() (
      { [[ $desired_running == true ]] && ! reader_service_ready reader "$reader_ref" "$image_id"; }; then
     reader_attempted=1
     if ! apply_compose_service reader "$reader_ref" "$image_id" "$desired_running" "$force_reader"; then
-      failure="Reader 启动或健康检查失败，请通过菜单 8 的部署诊断检查服务"
+      failure="Reader 启动或健康检查失败，请检查容器运行状态"
     fi
   fi
   if [[ -z $failure && $managed == 1 ]] && ! webview_workspace_runtime_matches reader-next; then
@@ -1866,87 +1830,6 @@ show_status() {
   echo -e "Linux 内核：$(uname -r)"
   echo -e "拥塞控制：$(congestion_state)"
   echo
-}
-
-# Diagnose using only the service's loopback endpoints and a controlled page.
-webview_chromium_probe() {
-  timeout --kill-after=2s 12s docker exec -i "$1" node >/dev/null 2>&1 <<'NODE'
-const http = require("node:http");
-const { once } = require("node:events");
-const marker = "mihomo-next-local-render-probe";
-const fixture = http.createServer((req, res) => {
-  res.writeHead(200, { "content-type": "text/html" });
-  res.end('<main></main><script>document.querySelector("main").textContent = "' + marker + '";</script>');
-});
-async function check() {
-  fixture.listen(0, "127.0.0.1");
-  await once(fixture, "listening");
-  const result = await fetch("http://127.0.0.1:8050/render.html", {
-    method: "POST",
-    body: JSON.stringify({ url: "http://127.0.0.1:" + fixture.address().port + "/" }),
-    signal: AbortSignal.timeout(9500),
-  });
-  if (!result.ok || !(await result.text()).includes("<main>" + marker + "</main>")) {
-    process.exitCode = 1;
-  }
-}
-check().catch(() => { process.exitCode = 1; }).finally(() => {
-  fixture.closeAllConnections();
-  fixture.close();
-});
-NODE
-}
-
-reader_deployment_diagnostics() {
-  local webview state status deployment_probe_timeout=4s
-  load_info && require_reality || return 1
-  if reader_http_ready "http://127.0.0.1:$READER_PORT/"; then
-    print_ok "Reader 本机 HTTP 可用"
-  else
-    print_warn "Reader 本机 HTTP 未就绪"
-  fi
-  caddy_certificate_status
-  webview=$(webview_container) && status=0 || status=$?
-  if deployment_probe_timed_out "$status"; then
-    print_warn "Docker 容器查找超时，未能定位 WebView"
-    return 0
-  elif [[ $status != 0 ]]; then
-    print_warn "未找到唯一的 WebView 容器，请检查菜单 8 的安装状态"
-    return 0
-  fi
-  state=$(deployment_probe_command docker inspect -f '{{.State.Running}}' "$webview" 2>/dev/null) && status=0 || status=$?
-  if deployment_probe_timed_out "$status"; then
-    print_warn "WebView 容器状态查询超时"
-    return 0
-  fi
-  if [[ $state == false ]]; then
-    print_warn "WebView 当前已停止"
-    return 0
-  fi
-  if [[ $status != 0 || $state != true ]] || ! deployment_probe_command docker exec "$webview" node -e '
-    fetch("http://127.0.0.1:8050/health", {signal: AbortSignal.timeout(2500)})
-      .then(response => { if (!response.ok) process.exitCode = 1 })
-      .catch(() => { process.exitCode = 1 })
-  ' >/dev/null 2>&1; then
-    print_warn "WebView 服务 HTTP 未就绪"
-    return 0
-  fi
-  print_ok "WebView 服务 HTTP 可用"
-  if webview_chromium_probe "$webview"; then
-    print_ok "WebView Chromium 已渲染本机测试页"
-  else
-    print_warn "WebView HTTP 可用，但 Chromium 测试页渲染失败或超过诊断时限"
-  fi
-  if compose_uses_workspace_token "$COMPOSE_FILE"; then
-    check_workspace_token_file && check_workspace_effective_config "$COMPOSE_FILE" || return 1
-    if webview_workspace_runtime_matches reader-next && webview_workspace_runtime_matches "$webview"; then
-      print_ok "Reader 和 WebView 容器的验证配置一致"
-    elif deployment_probe_timed_out "$?"; then
-      print_warn "容器验证配置查询超时，请检查 Docker 后重试"
-    else
-      print_warn "运行容器的验证配置待同步，请通过菜单 8 选择当前 WebView 版本重跑"
-    fi
-  fi
 }
 
 # ─── 9-10. 更新 ───
@@ -2379,7 +2262,7 @@ update_webview() (
      { [[ $desired_running == true ]] && ! reader_service_ready webview "$ref" "$image_id"; }; then
     webview_attempted=1
     if ! apply_compose_service webview "$ref" "$image_id" "$desired_running" "$reconfigure_webview"; then
-      failure="WebView 启动或健康检查失败，请通过菜单 8 的部署诊断检查服务"
+      failure="WebView 启动或健康检查失败，请检查容器运行状态"
     fi
   fi
   if [[ -z $failure && -n $workspace_token ]] &&
@@ -2776,13 +2659,11 @@ menu() {
       echo "Reader 管理"
       echo -e "${Green}1.${Font} 更新 / 指定版本 Reader"
       echo -e "${Green}2.${Font} 安装 / 更新 / 指定版本 WebView"
-      echo -e "${Green}3.${Font} 部署诊断（本机）"
       echo -e "${Green}0.${Font} 返回主菜单"
       read -rp "请输入数字：" menu_num || return 0
       case "$menu_num" in
         1) update_reader ;;
         2) update_webview ;;
-        3) reader_deployment_diagnostics ;;
         0) continue ;;
         *) print_error "请输入正确的数字" ;;
       esac

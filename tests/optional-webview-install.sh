@@ -52,11 +52,6 @@ show_info() { :; }
 systemctl() { :; }
 flock() { [[ "$*" == '-x 9' ]]; }
 sleep() { :; }
-timeout() {
-  [[ $1 != --kill-after=* ]] || shift
-  shift
-  "$@"
-}
 mv() {
   if [[ ${!#} == "$STATE_DIR/webview-version" && -e $STATE_DIR/fail-version-record ]]; then
     return 1
@@ -113,14 +108,6 @@ docker() {
       fi
       ;;
     info) echo '["name=seccomp,profile=builtin"]' ;;
-    exec)
-      if [[ $2 == -i ]]; then
-        cat >/dev/null
-        [[ ! -e $STATE_DIR/fail-render ]] || { echo fixture-private-diagnostic; return 1; }
-      else
-        [[ ! -e $STATE_DIR/fail-http ]] || { echo fixture-private-diagnostic; return 1; }
-      fi
-      ;;
     ps)
       if [[ -f $STATE_DIR/webview.container ]]; then echo 'webview-id False'; fi
       ;;
@@ -528,19 +515,7 @@ for entry in plugin standalone; do
   expect cmp -s "$token_file" "$STATE_DIR/webview.token"
   expect has ' false exited ' "$STATE_DIR/webview.container"
   data_intact
-
-  sed -i 's/ false exited / true healthy /' "$STATE_DIR/webview.container"
-  touch "$STATE_DIR/fail-render"
-  run_ok $'8\n3'
-  expect has 'Reader 本机 HTTP 可用' "$STATE_DIR/menu.log"
-  expect has 'WebView 服务 HTTP 可用' "$STATE_DIR/menu.log"
-  expect has 'Chromium 测试页渲染失败' "$STATE_DIR/menu.log"
-  reject has 'fixture-private-diagnostic' "$STATE_DIR/menu.log"
-  reject grep -qFf "$token_file" "$STATE_DIR/menu.log" "$calls"
-  rm "$STATE_DIR/fail-render"
-  run_ok $'8\n3'
-  expect has 'Chromium 已渲染本机测试页' "$STATE_DIR/menu.log"
-  printf 'PASS %s Reader update repairs the companion and diagnostics separate HTTP from Chromium\n' "$entry"
+  printf 'PASS %s Reader update repairs the companion and preserves its stopped state\n' "$entry"
 
   reset workspace-override
   install_reader latest
