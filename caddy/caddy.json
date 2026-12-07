@@ -20,21 +20,12 @@
         "srvh1": {
           "listen": [":80"],
           "routes": [{
-            "match": [{
-              "host": ["{{DOMAIN}}"]
-            }],
             "handle": [{
               "handler": "static_response",
               "headers": {
-                "Location": ["https://{{DOMAIN}}{{PORT_SUFFIX}}{http.request.uri}"]
+                "Location": ["https://{http.request.host}{{PORT_SUFFIX}}{http.request.uri}"]
               },
               "status_code": 302
-            }]
-          },
-          {
-            "handle": [{
-              "handler": "static_response",
-              "status_code": 404
             }]
           }]
         },
