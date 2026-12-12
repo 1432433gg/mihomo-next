@@ -7,7 +7,7 @@ root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 export COMPOSE_ANSI=never
 
-fail() { echo "FAIL $entry $name: $*" >&2; cat "$root/output" "$calls" >&2; exit 1; }
+fail() { echo "FAIL $entry $name: $*" >&2;  exit 1; }
 has() { grep -Fq -- "$1" "$2"; }
 reset() {
   name=$1
@@ -209,7 +209,7 @@ record_files() {
 
 trace_action() {
   local input=$1
-  echo "=== $name input ${input//$'\n'/ /} ==="
+  echo "=== $name action ${input:0:1} ==="
   sed 's/^/call /' "$calls"
   printf 'downloads:'
   sort "$downloads" | xargs -r printf ' %s'
@@ -235,7 +235,7 @@ run_ok() {
   trace_action "$1"
   if [[ $entry == menu && $1 == 4* ]]; then
     config_snapshot >"$root/post"
-    diff -U0 "$root/pre" "$root/post" || [[ $? == 1 ]]
+    if ! cmp -s "$root/pre" "$root/post"; then echo "configuration changed"; fi
   fi
   case ${1:0:1} in
     1|2|3) record_files ;;
@@ -301,15 +301,16 @@ fixture_os=ubuntu
 run_ok 5
 has '更新 Linux 内核（仅 Debian）' "$root/output"
 capture ubuntu
-run_fail invalid
+run_ok $'\ninvalid\n10\n0'
 has '请输入正确的数字' "$root/output"
-[[ $(grep -c '一键安装脚本' "$root/output") == 1 ]]
+[[ $(grep -c '一键安装脚本' "$root/output") == 4 ]]
+[[ ! -s $calls && ! -s $downloads ]]
 reset legacy
 mkdir -p "$STATE_DIR"
 echo 'MODE=reality' >"$STATE_DIR/info.conf"
-for choice in 1 2 3 4 5; do
+for choice in 1 2 3 4 5 6; do
   unchanged "$choice"
-  has '这是旧版本的安装，请重装系统后再使用 1.2.0' "$root/output"
+  has '这是旧版本的安装，请重装系统后再使用 1.2.1' "$root/output"
 done
 capture legacy
 
@@ -350,7 +351,7 @@ for name in vless ss reader; do
   case $name in
     vless)
       check_management '修改 UUID' '修改端口（当前 443，VLESS 和 Reader 共用）' "$cert_item" "$mihomo_item" "${reader_items[@]}"
-      has 'UUID：' "$root/output"
+      ! has 'UUID：' "$root/output" || fail 'status credentials'
       run_ok $'4\n1\n22222222-2222-4222-8222-222222222222'
       requests mihomo/vless-reality.yaml
       has '22222222-2222' "$MIHOMO_CONF"
@@ -384,8 +385,7 @@ run_ok $'4\n0\n5'
 capture combined
 check_management "${ss_items[@]}" '修改 Reader 端口（当前 443）' "$cert_item" "$mihomo_item" "${reader_items[@]}"
 has 'Shadowsocks 2022 + Reader' "$root/output"
-has '密码：' "$root/output"
-has 'https://example.invalid' "$root/output"
+if grep -Eq '密码：|https://example.invalid' "$root/output"; then fail 'status credentials'; fi
 cp "$CADDY_CONF" "$root/caddy-before"
 cp "$COMPOSE_FILE" "$root/compose-before"
 run_ok $'4\n1\nAAAAAAAAAAAAAAAAAAAAAA=='
@@ -403,7 +403,7 @@ has '"listen": [":5443"]' "$CADDY_CONF"
 has 'host}:5443' "$CADDY_CONF"
 cmp "$MIHOMO_CONF" "$root/ss-before"
 cmp "$COMPOSE_FILE" "$root/compose-before"
-run_ok 5
+run_ok 6
 has 'https://example.invalid:5443' "$root/output"
 requests
 busy=15432
@@ -428,7 +428,7 @@ requests reader/docker-compose.yaml
 run_ok $'4\n4'
 requests
 has 'start caddy' "$calls"
-run_fail $'4\n10'
+run_ok $'4\n10\n\n0\n0'
 has '请输入正确的数字' "$root/output"
 for port in 80 8080 5443; do
   reset "conflict-$port"
@@ -463,12 +463,12 @@ echo 'PASS deployment combinations, refusals, version selection, port isolation,
   update_kernel() { echo test-kernel; }
   install_bbr() { echo test-bbr; }
   update_script() { echo test-update; }
-  for command in '6 test-kernel' '7 test-bbr' '0 test-update'; do
+  for command in '7 test-kernel' '8 test-bbr' '9 test-update'; do
     run_ok "${command% *}"$'\n5'
     has "${command#* }" "$root/output"
     [[ $(grep -c '一键安装脚本' "$root/output") == 1 ]]
   done
-  echo 'PASS one action per launch, menu 6, 7, 0 dispatch'
+  echo 'PASS one action per launch, menu 7, 8, 9 dispatch'
 )
 
 TEMPLATE_DIR=""

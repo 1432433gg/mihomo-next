@@ -12,7 +12,7 @@ export SELF_UPDATE_URL="https://raw.githubusercontent.com/1432433gg/mihomo-next/
 
 git -C "$repo" show "$baseline:install.sh" >"$SELF_UPDATE_INSTALLER"
 grep -Fx 'SCRIPT_VERSION="1.1.2"' "$SELF_UPDATE_INSTALLER"
-grep -Fx 'SCRIPT_VERSION="1.2.0"' "$SELF_UPDATE_DOWNLOAD"
+grep -Fx 'SCRIPT_VERSION="1.2.1"' "$SELF_UPDATE_DOWNLOAD"
 [[ ! -e $scratch/.git ]]
 
 cat >"$scratch/host-fixture.sh" <<'FIXTURE'
@@ -50,27 +50,42 @@ cd "$scratch"
 run_upgrade() {
   local input=$1 output=$2
   if ! BASH_ENV="$scratch/host-fixture.sh" bash "$SELF_UPDATE_INSTALLER" <<<"$input" >"$output" 2>&1; then
-    cat "$output" >&2
+    echo "Upgrade fixture failed" >&2
     return 1
   fi
 }
 
-run_upgrade 3 upgrade.log
-cmp "$SELF_UPDATE_INSTALLER" "$SELF_UPDATE_DOWNLOAD"
-grep -F '已从 1.1.2 升级到 1.2.0' upgrade.log
-grep -F '[1.2.0]' upgrade.log
-printf 'launch 1.1.2\ndownload %s\nreplace %s\nlaunch 1.2.0\n' \
-  "$SELF_UPDATE_URL" "$SELF_UPDATE_INSTALLER" >expected
-diff -u expected "$SELF_UPDATE_TRACE"
+mkdir state
+printf 'PROXY=\nDOMAIN=example.invalid\nREADER_PUBLIC_PORT=443\nREADER_VERSION=latest\n' >state/deployment.conf
+cp state/deployment.conf saved
+for old in 1.1.2 1.2.0; do
+  input=3
+  if [[ $old == 1.2.0 ]]; then
+    git -C "$repo" show 21eb278833060d29d422315c983fbc1b642f0694:install.sh >"$SELF_UPDATE_INSTALLER"
+    input=0
+  fi
+  : >"$SELF_UPDATE_TRACE"
+  run_upgrade "$input" upgrade.log
+  cmp "$SELF_UPDATE_INSTALLER" "$SELF_UPDATE_DOWNLOAD"
+  grep -F "已从 $old 升级到 1.2.1" upgrade.log
+  printf 'launch %s\ndownload %s\nreplace %s\nlaunch 1.2.1\n' \
+    "$old" "$SELF_UPDATE_URL" "$SELF_UPDATE_INSTALLER" >expected
+  diff -u expected "$SELF_UPDATE_TRACE"
+  cmp state/deployment.conf saved
+  echo "PASS $old item $input replacement and single relaunch"
+done
 
 : >"$SELF_UPDATE_TRACE"
-run_upgrade 0 current.log
+run_upgrade 9 current.log
 cmp "$SELF_UPDATE_INSTALLER" "$SELF_UPDATE_DOWNLOAD"
-grep -F '[1.2.0]' current.log
-grep -F '已是最新版本 1.2.0' current.log
-printf 'launch 1.2.0\ndownload %s\n' "$SELF_UPDATE_URL" >expected
+grep -F '已是最新版本 1.2.1' current.log
+printf 'launch 1.2.1\ndownload %s\n' "$SELF_UPDATE_URL" >expected
 diff -u expected "$SELF_UPDATE_TRACE"
-
-printf 'Requested URL: %s\n' "$SELF_UPDATE_URL"
+: >"$SELF_UPDATE_TRACE"
+run_upgrade 0 exit.log
+printf 'launch 1.2.1\n' >expected
+diff -u expected "$SELF_UPDATE_TRACE"
+cmp state/deployment.conf saved
+echo "Requested URL $SELF_UPDATE_URL"
 sha256sum "$SELF_UPDATE_INSTALLER" "$SELF_UPDATE_DOWNLOAD"
-printf 'PASS AC-14 exact standalone upgrade, relaunch, and same-version no replacement\n'
+echo 'PASS 9 no replacement, 0 no download, saved state unchanged'

@@ -7,7 +7,7 @@
 #   wget -N https://raw.githubusercontent.com/1432433gg/mihomo-next/main/install.sh && chmod +x install.sh && ./install.sh
 #
 
-SCRIPT_VERSION="1.2.0"
+SCRIPT_VERSION="1.2.1"
 
 # ─── 路径 ───
 STATE_DIR=/etc/mihomo-next
@@ -65,7 +65,8 @@ READER_PORT=8080
 # 也避开 Linux 出站连接用的临时端口（默认从 32768 开始），免得重启时端口被占
 SS_PORT_MIN=10000
 SS_PORT_MAX=32767
-SS_CIPHER=2022-blake3-aes-128-gcm
+DEFAULT_SS_CIPHER=2022-blake3-aes-128-gcm
+SS_CIPHER=$DEFAULT_SS_CIPHER
 
 # 配置文件模板放在仓库的各个目录里；只下载了 install.sh 时，运行时从 GitHub 下载
 REPO_RAW=https://raw.githubusercontent.com/1432433gg/mihomo-next/main
@@ -251,7 +252,7 @@ apt_update() {
 install_deps() {
   print_info "安装依赖"
   apt_update || exit 1
-  apt_install wget curl lsof tar gzip ca-certificates openssl dnsutils chrony
+  apt_install wget curl lsof tar gzip ca-certificates openssl dnsutils chrony python3-yaml python3-cryptography iproute2
   judge "安装依赖"
 }
 
@@ -405,10 +406,12 @@ time_sync_state() {
 
 
 # Read only known keys as data. Never execute a saved configuration.
-STATE_KEYS=(PROXY DOMAIN VLESS_PORT UUID PRIVATE_KEY PUBLIC_KEY SS_PORT SS_PASSWORD READER_PUBLIC_PORT READER_VERSION)
+STATE_KEYS=(PROXY DOMAIN VLESS_PORT UUID PRIVATE_KEY PUBLIC_KEY SS_PORT SS_PASSWORD READER_PUBLIC_PORT READER_VERSION
+  SS_CIPHER SS_UDP VLESS_FLOW VLESS_SNI SHORT_ID SYNCED)
 load_info() {
   local key value
   for key in "${STATE_KEYS[@]}"; do printf -v "$key" '%s' ''; done
+  SS_CIPHER=$DEFAULT_SS_CIPHER SS_UDP=true VLESS_FLOW=xtls-rprx-vision
   if [[ -e $STATE_DIR/info.conf ]]; then
     DEPLOYMENT=旧版本安装，请重装系统
     return 0
@@ -423,7 +426,7 @@ load_info() {
   case $PROXY in
     vless)
       [[ -n $UUID && -n $PRIVATE_KEY && -n $PUBLIC_KEY && $VLESS_PORT == "$READER_PUBLIC_PORT" && -n $VLESS_PORT ]] || return 1
-      DEPLOYMENT='VLESS Reality' ;;
+      DEPLOYMENT='VLESS Reality + Reader' ;;
     ss)
       [[ -n $SS_PASSWORD && -n $SS_PORT ]] || return 1
       DEPLOYMENT='Shadowsocks 2022'
@@ -448,30 +451,42 @@ save_info() {
 }
 
 deployment_line() {
-  echo -e "   Deployment：${Green}${DEPLOYMENT}${Font}"
+  echo -e "${1:-}当前部署：${Green}${DEPLOYMENT}${Font}"
 }
 
 show_info() {
-  local ip suffix=""
+  local ip suffix="" label=Reader udp=开启
+  if [[ ${1:-} == sections ]]; then
+    case $PROXY in
+      ss) echo "—————— Shadowsocks 2022 ——————" ;;
+      vless) echo "—————— VLESS Reality ——————" ;;
+    esac
+  fi
   if [[ $PROXY == ss ]]; then
-    ip=$(get_public_ip 4 || get_public_ip 6)
+    ip=$(get_public_ip 4 || get_public_ip 6 || :)
+    [[ $SS_UDP != false ]] || udp=关闭
     echo -e "地址（IP）：${Blue}${ip:-获取失败，请填服务器的 IP}${Font}"
     echo -e "端口：${Blue}${SS_PORT}${Font}"
     echo -e "加密：${Blue}${SS_CIPHER}${Font}"
     echo -e "密码：${Blue}${SS_PASSWORD}${Font}"
-    echo -e "UDP：${Blue}开启${Font}"
+    echo -e "UDP：${Blue}${udp}${Font}"
   elif [[ $PROXY == vless ]]; then
     echo -e "地址（域名）：${Blue}${DOMAIN}${Font}"
     echo -e "端口：${Blue}${VLESS_PORT}${Font}"
     echo -e "UUID：${Blue}${UUID}${Font}"
-    echo -e "流控：${Blue}xtls-rprx-vision${Font}"
-    echo -e "SNI：${Blue}${DOMAIN}${Font}"
+    echo -e "流控：${Blue}${VLESS_FLOW:-（空）}${Font}"
+    echo -e "SNI：${Blue}${VLESS_SNI:-$DOMAIN}${Font}"
     echo -e "公钥（public-key）：${Blue}${PUBLIC_KEY}${Font}"
-    echo -e "short-id：${Blue}（空）${Font}"
+    echo -e "short-id：${Blue}${SHORT_ID:-（空）}${Font}"
   fi
   if has_reader; then
     [[ $READER_PUBLIC_PORT == 443 ]] || suffix=":$READER_PUBLIC_PORT"
-    echo -e "Reader：${Blue}https://${DOMAIN}${suffix}${Font}"
+    if [[ ${1:-} == sections ]]; then
+      if [[ -n $PROXY ]]; then echo; fi
+      echo "—————— Reader ——————"
+      label=访问地址
+    fi
+    echo -e "${label}：${Blue}https://${DOMAIN}${suffix}${Font}"
   fi
 }
 
@@ -480,7 +495,9 @@ new_uuid() {
 }
 
 new_ss_password() {
-  head -c 16 /dev/urandom | base64
+  local bytes=16
+  [[ $SS_CIPHER == "$DEFAULT_SS_CIPHER" ]] || bytes=32
+  head -c "$bytes" /dev/urandom | base64
 }
 
 # 端口的 TCP 或 UDP 有没有被占用。第一次安装时选端口还在装依赖之前，系统可能还没有 lsof，
@@ -588,6 +605,12 @@ write_mihomo_service() {
 }
 
 write_mihomo_config() {
+  if [[ ${SYNCED:-} == 1 ]]; then
+    local port=$SS_PORT value=$SS_PASSWORD
+    if [[ $PROXY == vless ]]; then port=$VLESS_PORT; value=$UUID; fi
+    connection_data patch 3<<<"$port"$'\n'"$value" >/dev/null 2>&1 || { print_error "请检查配置并在 Connection 中同步"; return 1; }
+    return 0
+  fi
   if [[ $PROXY == ss ]]; then
     render_template mihomo/shadowsocks-2022.yaml "$MIHOMO_CONF" \
       PORT="$SS_PORT" SS_PASSWORD="$SS_PASSWORD" SS_CIPHER="$SS_CIPHER" || return 1
@@ -1215,10 +1238,11 @@ modify_credential() {
     input=$(echo "$input" | tr -d '[:space:]')
     if [[ -z $input ]]; then
       SS_PASSWORD=$(new_ss_password)
-    elif [[ $input =~ ^[A-Za-z0-9+/]{22}==$ ]]; then
+    elif [[ $SS_CIPHER == "$DEFAULT_SS_CIPHER" && $input =~ ^[A-Za-z0-9+/]{22}==$ ]] ||
+         [[ $SS_CIPHER != "$DEFAULT_SS_CIPHER" && $input =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
       SS_PASSWORD=$input
     else
-      print_error "密码格式不正确：要 16 字节的 base64（24 个字符，以 == 结尾），可以用 openssl rand -base64 16 生成"
+      print_error "密码格式不正确，请使用与当前加密方式匹配的 base64 密钥"
       return 1
     fi
   else
@@ -1663,7 +1687,7 @@ reissue_cert() {
   wait_for_cert
 }
 
-# ─── 6. 更新 Linux 内核 ───
+# ─── 7. 更新 Linux 内核 ───
 # 已安装的具体版本内核包里，除了新内核和正在运行的内核，其余都删掉
 kernel_packages_to_remove() {
   local new_ver=$1 running=$2 pkg ver
@@ -1756,7 +1780,7 @@ update_kernel() {
   fi
 }
 
-# ─── 7. BBR ───
+# ─── 8. BBR ───
 install_bbr() {
   local dir
   dir=$(mktemp -d)
@@ -1770,7 +1794,7 @@ install_bbr() {
   rm -rf "$dir"
 }
 
-# ─── 0. 升级脚本 ───
+# ─── 9. 升级脚本 ───
 # $1 比 $2 新时返回成功
 version_gt() {
   [[ $1 != "$2" && $(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1) == "$1" ]]
@@ -1813,13 +1837,381 @@ update_script() {
   exec bash "$self"
 }
 
+# Keep the parser and local verifier in the downloadable script. Only file paths
+# and the operation cross argv. The YAML and the record are never shell input.
+connection_data() {
+  python3 -IB - "$1" "$INFO_FILE" "$MIHOMO_CONF" "$CADDY_CONF" "$MIHOMO_BIN" \
+    "$CADDY_TLS_PORT" "$READER_PORT" "$DEFAULT_SS_CIPHER" <<'PYTHON'
+import base64
+import json
+import os
+import re
+import socket
+import stat
+import subprocess as sp
+import sys
+import tempfile
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+import yaml
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+_, action, record, config, caddy, binary, fallback, reader, default_cipher = sys.argv
+record, config, caddy = map(Path, (record, config, caddy))
+
+
+def require(ok):
+    if not ok:
+        raise ValueError("unverified settings")
+
+
+def read(path):
+    fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        require(stat.S_ISREG(os.fstat(fd).st_mode))
+        data = f.read(1024 * 1024 + 1)
+        require(0 < len(data) <= 1024 * 1024)
+        return data
+
+
+def fields(raw):
+    result = {}
+    for line in raw.decode().splitlines():
+        key, value = line.split("=", 1)
+        require(re.fullmatch("[A-Z_]+", key) and key not in result)
+        result[key] = value
+    return result
+
+
+# Compose scalar nodes as strings, including digit-only short IDs. Refuse
+# duplicate keys, tags, anchors and aliases instead of guessing their meaning.
+def parse(text):
+    for event in yaml.parse(text, Loader=yaml.SafeLoader):
+        require(not getattr(event, "anchor", None) and not getattr(event, "tag", None))
+
+    def unpack(node):
+        if isinstance(node, yaml.ScalarNode):
+            return node.value
+        if isinstance(node, yaml.SequenceNode):
+            return [unpack(child) for child in node.value]
+        require(isinstance(node, yaml.MappingNode))
+        result = {}
+        for key, value in node.value:
+            require(isinstance(key, yaml.ScalarNode) and key.value not in result)
+            result[key.value] = unpack(value)
+        return result
+
+    tree = yaml.compose(text, Loader=yaml.SafeLoader)
+    return tree, unpack(tree)
+
+
+def one(items):
+    require(isinstance(items, list) and len(items) == 1)
+    return items[0]
+
+
+def public_key(private):
+    require(re.fullmatch(r"[\w-]{43}", private, re.ASCII))
+    secret = base64.urlsafe_b64decode(private + "=")
+    require(base64.urlsafe_b64encode(secret).decode().rstrip("=") == private)
+    key = X25519PrivateKey.from_private_bytes(secret).public_key()
+    return base64.urlsafe_b64encode(key.public_bytes(Encoding.Raw, PublicFormat.Raw)).decode().rstrip("=")
+
+
+def connection(doc, saved):
+    # A local test must never use someone else's outbound proxy or DNS rules.
+    require(set(doc) <= {"log-level", "mode", "ipv6", "listeners", "rules"})
+    require(doc.get("mode", "rule") == "rule" and doc["ipv6"].lower() == "false")
+    require(doc["rules"] == ["MATCH,DIRECT"])
+    item = one(doc["listeners"])
+    port = item["port"]
+    require(re.fullmatch("[1-9][0-9]{0,4}", port) and int(port) <= 65535)
+    require(port not in ("80", reader, fallback) and item["listen"] == "0.0.0.0")
+    common = {"name", "type", "listen", "port"}
+    if saved["PROXY"] == "ss":
+        require(set(item) == common | {"cipher", "password", "udp"})
+        require(item["name"] == "ss-in" and item["type"] == "shadowsocks")
+        require(port != saved.get("READER_PUBLIC_PORT"))
+        cipher, password, udp = item["cipher"], item["password"], item["udp"].lower()
+        require(udp in ("true", "false"))
+        sizes = {default_cipher: 16, "2022-blake3-aes-256-gcm": 32,
+                 "2022-blake3-chacha20-poly1305": 32}
+        key = base64.b64decode(password, validate=True)
+        require(len(key) == sizes[cipher] and base64.b64encode(key).decode() == password)
+        return dict(SS_PORT=port, SS_CIPHER=cipher, SS_PASSWORD=password, SS_UDP=udp)
+
+    require(saved["PROXY"] == "vless" and item["type"] == "vless")
+    require(set(item) == common | {"users", "reality-config"})
+    require(item["name"] == "vless-reality-in")
+    user = one(item["users"])
+    require(set(user) <= {"uuid", "flow"})
+    uuid, flow = user["uuid"], user.get("flow", "")
+    require(re.fullmatch("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", uuid))
+    require(flow in ("", "xtls-rprx-vision"))
+    reality = item["reality-config"]
+    require(set(reality) == {"dest", "private-key", "short-id", "server-names"})
+    require(reality["dest"] == "127.0.0.1:" + fallback)
+    sid, sni = one(reality["short-id"]), one(reality["server-names"])
+    require(re.fullmatch("([0-9a-fA-F]{2}){0,8}", sid))
+    require(len(sni) <= 253 and re.fullmatch(
+        r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}", sni))
+    private = reality["private-key"]
+    return dict(VLESS_PORT=port, READER_PUBLIC_PORT=port, UUID=uuid, PRIVATE_KEY=private,
+                PUBLIC_KEY=public_key(private), VLESS_FLOW=flow, VLESS_SNI=sni, SHORT_ID=sid)
+
+
+def redirect_matches(saved, port):
+    data = read(caddy)
+    servers = json.loads(data)["apps"]["http"]["servers"]
+    require(servers["reader"]["listen"] == ["127.0.0.1:" + fallback])
+    require(one(one(servers["reader"]["routes"][0]["match"])["host"]) == saved["DOMAIN"])
+    redirect = one(one(servers["redirect"]["routes"])["handle"])
+    suffix = "" if port == "443" else ":" + port
+    require(redirect["headers"]["Location"] == ["https://{http.request.host}" + suffix + "{http.request.uri}"])
+    return data
+
+def run(*cmd, timeout=5):
+    return sp.check_output(cmd, stderr=sp.DEVNULL, stdin=sp.DEVNULL, timeout=timeout)
+
+
+def service_pid():
+    run("systemctl", "is-active", "--quiet", "mihomo")
+    pid = int(run("systemctl", "show", "-p", "MainPID", "--value", "mihomo"))
+    require(pid > 1)
+    return pid
+
+
+def owns(pid, port, udp):
+    for protocol, expected in (("-t", True), ("-u", udp)):
+        rows = run("ss", "-Hlnp", protocol, "sport = :" + port, timeout=2).decode().splitlines()
+        if bool(rows) != expected:
+            return False
+        for row in rows:
+            if set(re.findall(r"pid=(\d+)", row)) != {str(pid)}:
+                return False
+            if row.split()[3] not in ("*:" + port, "0.0.0.0:" + port, "[::]:" + port):
+                return False
+    return True
+
+
+def test_socket(stack, protocol):
+    sock = stack.enter_context(socket.socket(socket.AF_INET, protocol))
+    sock.bind(("127.0.0.1", 0))
+    sock.settimeout(1.5)
+    return sock
+
+
+def endpoint(sock):
+    return "127.0.0.1:" + str(sock.getsockname()[1])
+
+
+def local_probe(settings):
+    # A separate client must actually deliver a fresh nonce through the listener.
+    proxy = dict(name="verify", server="127.0.0.1", udp=True)
+    if "SS_PORT" in settings:
+        proxy.update(type="ss", port=int(settings["SS_PORT"]), cipher=settings["SS_CIPHER"],
+                     password=settings["SS_PASSWORD"])
+    else:
+        proxy.update(type="vless", port=int(settings["VLESS_PORT"]), uuid=settings["UUID"],
+                     flow=settings["VLESS_FLOW"], tls=True, servername=settings["VLESS_SNI"])
+        proxy["client-fingerprint"] = "chrome"
+        proxy["reality-opts"] = {"public-key": settings["PUBLIC_KEY"], "short-id": settings["SHORT_ID"]}
+
+    with tempfile.TemporaryDirectory(dir=str(record.parent)) as directory, ExitStack() as stack:
+        target = test_socket(stack, socket.SOCK_STREAM)
+        target.listen(1)
+        local = test_socket(stack, socket.SOCK_STREAM)
+        tunnels = [dict(network=["tcp"], address=endpoint(local), target=endpoint(target), proxy="verify")]
+        udp = settings.get("SS_UDP") == "true"
+        if udp:
+            sink = test_socket(stack, socket.SOCK_DGRAM)
+            relay = test_socket(stack, socket.SOCK_DGRAM)
+            tunnels.append(dict(network=["udp"], address=endpoint(relay), target=endpoint(sink), proxy="verify"))
+            relay.close()
+        client_config = {"log-level": "silent", "mode": "rule", "proxies": [proxy], "tunnels": tunnels}
+        (Path(directory) / "config.yaml").write_text(json.dumps(client_config))
+        address = local.getsockname()
+        local.close()
+        client = sp.Popen([binary, "-d", directory], stdin=sp.DEVNULL,
+                          stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        try:
+            for _ in range(30):
+                require(client.poll() is None)
+                try:
+                    stream = stack.enter_context(socket.create_connection(address, timeout=1.5))
+                    break
+                except ConnectionRefusedError:
+                    time.sleep(0.05)
+            else:
+                return False
+            nonce = os.urandom(32)
+            stream.sendall(nonce)
+            peer = stack.enter_context(target.accept()[0])
+            peer.settimeout(1.5)
+            require(peer.recv(len(nonce), socket.MSG_WAITALL) == nonce)
+            peer.sendall(nonce)
+            require(stream.recv(len(nonce), socket.MSG_WAITALL) == nonce)
+            if udp:
+                source = test_socket(stack, socket.SOCK_DGRAM)
+                source.sendto(nonce, ("127.0.0.1", int(tunnels[1]["address"].split(":")[1])))
+                data, remote = sink.recvfrom(64)
+                require(data == nonce)
+                sink.sendto(data, remote)
+                require(source.recv(64) == nonce)
+            return client.poll() is None
+        finally:
+            client.kill()
+            client.wait(timeout=2)
+
+
+def verify(pid, changes):
+    port = changes.get("SS_PORT") or changes["VLESS_PORT"]
+    udp = changes.get("SS_UDP") == "true"
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        require(service_pid() == pid)
+        try:
+            if owns(pid, port, udp) and local_probe(changes):
+                require(service_pid() == pid and owns(pid, port, udp))
+                return
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.25)
+    raise TimeoutError()
+
+def replace(path, data, check):
+    # Keep the old inode until the replacement has been read back successfully.
+    with tempfile.TemporaryDirectory(dir=str(path.parent)) as directory:
+        tmp, old = Path(directory) / "new", Path(directory) / "old"
+        with tmp.open("xb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.link(str(path), str(old))
+        check()
+        os.replace(str(tmp), str(path))
+        try:
+            require(read(path) == data and stat.S_IMODE(path.stat().st_mode) == 0o600)
+        except Exception:
+            os.replace(str(old), str(path))
+            raise
+
+
+def patch(tree, text, settings):
+    # Management may change only the requested scalars in a synced file.
+    # Slice by parser offsets so comments, spelling and unrelated fields survive.
+    port, credential = os.fdopen(3).read().splitlines()
+    item = one(dict((k.value, v) for k, v in tree.value)["listeners"].value)
+    nodes = {k.value: v for k, v in item.value}
+    if "SS_PORT" in settings:
+        pkey, ckey, target = "SS_PORT", "SS_PASSWORD", nodes["password"]
+    else:
+        user = one(nodes["users"].value)
+        pkey, ckey = "VLESS_PORT", "UUID"
+        target = dict((k.value, v) for k, v in user.value)["uuid"]
+    edits = []
+    if port != settings[pkey]:
+        edits.append((nodes["port"], port))
+    if credential != settings[ckey]:
+        edits.append((target, json.dumps(credential)))
+    for node, value in sorted(edits, key=lambda e: e[0].start_mark.index, reverse=True):
+        text = text[:node.start_mark.index] + value + text[node.end_mark.index:]
+    return text.encode()
+
+
+def main():
+    os.umask(0o077)
+    original, contents = read(record), read(config)
+    saved = fields(original)
+    saved.setdefault("SS_CIPHER", default_cipher)
+    saved.setdefault("SS_UDP", "true")
+    saved.setdefault("VLESS_FLOW", "xtls-rprx-vision")
+    saved["VLESS_SNI"] = saved.get("VLESS_SNI") or saved.get("DOMAIN", "")
+    saved.setdefault("SHORT_ID", "")
+    text = contents.decode()
+    tree, doc = parse(text)
+    changes = connection(doc, saved)
+    redirect = None
+
+    def unchanged():
+        require(read(record) == original and read(config) == contents)
+        if redirect is not None:
+            require(read(caddy) == redirect)
+
+    if action in ("compare", "patch"):
+        require(all(saved.get(k) == v for k, v in changes.items()))
+        if action == "patch":
+            edited = patch(tree, text, changes)
+            if contents != edited:
+                connection(parse(edited.decode())[1], saved)
+                replace(config, edited, unchanged)
+        return
+
+    require(action == "sync")
+    if "VLESS_PORT" in changes and changes["VLESS_PORT"] != saved["VLESS_PORT"]:
+        redirect = redirect_matches(saved, changes["VLESS_PORT"])
+    pid = service_pid()
+    run(binary, "-t", "-d", str(config.parent), timeout=15)
+    unchanged()
+    require(pid == service_pid())
+    run("systemctl", "reload", "mihomo", timeout=10)
+    verify(pid, changes)
+    saved.update(changes)
+    saved["SYNCED"] = "1"
+    data = "".join(k + "=" + v + "\n" for k, v in saved.items()).encode()
+    replace(record, data, unchanged)
+
+
+if __name__ == "__main__":
+    main()
+PYTHON
+}
+
+sync_connection() {
+  echo "正在同步最新信息……"
+  if connection_data sync >/dev/null 2>&1 && load_info >/dev/null 2>&1; then
+    echo -e "${Green}同步成功${Font}"
+  else
+    echo -e "${Red}同步失败${Font}"
+  fi
+}
+
+connection_menu() {
+  local selection
+  while :; do
+    echo "—————— 查看 Connection ——————"
+    deployment_line
+    echo
+    if [[ -n $PROXY ]] && ! connection_data compare >/dev/null 2>&1; then
+      echo -e "${Yellow}[提示] 配置已变更，请同步。${Font}"
+      echo
+    fi
+    show_info sections
+    echo
+    echo "—————— 操作 ——————"
+    if [[ -n $PROXY ]]; then echo -e "${Green}1.${Font}  同步最新信息"; fi
+    echo -e "${Green}0.${Font}  返回主菜单"
+    echo
+    read -rp "请输入数字：" selection || return 0
+    case $selection in
+      0) back=1; return 0 ;;
+      1) if [[ -n $PROXY ]]; then sync_connection; continue; fi ;;
+    esac
+    print_error "请输入正确的数字"
+  done
+}
+
 # ─── 菜单 ───
 show_menu() {
   local kernel='更新 Linux 内核'
   [[ $OS_ID == debian ]] || kernel+='（仅 Debian）'
   echo -e "   Mihomo Next 一键安装脚本 ${Red}[${SCRIPT_VERSION}]${Font}"
   echo "   https://github.com/1432433gg/mihomo-next"
-  deployment_line
+  echo
+  deployment_line "   "
   echo
   echo "—————— 安装 ——————"
   echo -e "${Green}1.${Font}  安装（Mihomo + VLESS Reality + Caddy + Reader）"
@@ -1828,10 +2220,14 @@ show_menu() {
   echo "—————— 管理 ——————"
   echo -e "${Green}4.${Font}  管理 Deployment"
   echo -e "${Green}5.${Font}  查看 Deployment"
+  echo -e "${Green}6.${Font}  查看 Connection"
   echo "—————— 系统 ——————"
-  echo -e "${Green}6.${Font}  $kernel"
-  echo -e "${Green}7.${Font}  安装 BBR 加速"
-  echo -e "${Green}0.${Font}  升级 脚本"
+  echo -e "${Green}7.${Font}  $kernel"
+  echo -e "${Green}8.${Font}  安装 BBR 加速"
+  echo "—————— 脚本 ——————"
+  echo -e "${Green}9.${Font}  升级脚本"
+  echo -e "${Green}0.${Font}  退出脚本"
+  echo
 }
 
 management_menu() {
@@ -1862,12 +2258,12 @@ management_menu() {
     add_action update_webview '安装 / 更新 / 指定版本 WebView'
   fi
   echo -e "${Green}0.${Font}  返回主菜单"
-  read -rp "请输入数字：" selection || return 0
-  if [[ $selection == 0 ]]; then back=1; return 0; fi
-  if [[ ! $selection =~ ^[1-9]$ ]] || (( selection > ${#actions[@]} )); then
+  while :; do
+    read -rp "请输入数字：" selection || return 0
+    if [[ $selection == 0 ]]; then back=1; return 0; fi
+    if [[ $selection =~ ^[1-9]$ ]] && (( selection <= ${#actions[@]} )); then break; fi
     print_error "请输入正确的数字"
-    return 1
-  fi
+  done
   local action=${actions[selection-1]}
   case $action in
     vless|reader|ss) modify_port "$action" ;;
@@ -1886,26 +2282,32 @@ menu() (
   while :; do
     show_menu
     read -rp "请输入数字：" choice || return 0
-    if [[ $choice =~ ^[1-5]$ && -e $STATE_DIR/info.conf ]]; then
-      print_error "这是旧版本的安装，请重装系统后再使用 1.2.0"
+    if [[ $choice =~ ^[1-6]$ && -e $STATE_DIR/info.conf ]]; then
+      print_error "这是旧版本的安装，请重装系统后再使用 1.2.1"
       return 1
     fi
     case $choice in
-      0) exec 9<&-; update_script; return $? ;;
-      4|5)
+      0) return 0 ;;
+      9) exec 9<&-; update_script; return $? ;;
+      4|5|6)
         if [[ ! -f $INFO_FILE ]]; then
           echo "请先通过菜单 1、2 或 3 完成安装"
           return 0
         fi ;;
-      1|2|3|6|7) ;;
-      *) print_error "请输入正确的数字"; return 1 ;;
+      1|2|3|7|8) ;;
+      *) print_error "请输入正确的数字"; continue ;;
     esac
     if [[ $choice == 5 ]]; then
       echo "—————— 查看 Deployment ——————"
       deployment_line
-      show_info
       show_status
       return $?
+    fi
+    if [[ $choice == 6 ]]; then
+      back=0
+      connection_menu || return 1
+      if (( back )); then continue; fi
+      return 0
     fi
     if [[ -z $TEMPLATE_DIR ]]; then
       TEMPLATE_DIR=$(mktemp -d) || return 1
@@ -1920,8 +2322,8 @@ menu() (
         management_menu || return 1
         if (( back )); then continue; fi
         return 0 ;;
-      6) update_kernel ;;
-      7) install_bbr ;;
+      7) update_kernel ;;
+      8) install_bbr ;;
     esac
     return $?
   done

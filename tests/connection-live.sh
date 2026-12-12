@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Opt-in, only inside a disposable Linux runner with a private network namespace.
+set -euo pipefail
+if [[ ${VERIFY_LOCAL_SERVICE:-} != 1 ]]; then
+  echo 'SKIP real service test (requires isolated systemd runner)'
+  exit 0
+fi
+[[ $EUID == 0 && $(readlink /proc/1/ns/net) != "$(readlink /proc/self/ns/net)" ]]
+repo=$(cd "$(dirname "$0")/.." && pwd)
+source "$repo/install.sh"
+umask 077
+root=$(mktemp -d)
+unit=connection-test-$$.service
+unit_file=/run/systemd/system/$unit
+[[ ! -e $unit_file ]]
+export unit root
+cleanup() {
+  /usr/bin/systemctl stop "$unit" >/dev/null 2>&1 || :
+  rm -f "$unit_file"
+  /usr/bin/systemctl daemon-reload
+  if [[ -n ${caddy_pid:-} ]]; then kill "$caddy_pid" || :; fi
+  rm -rf "$root"
+}
+trap cleanup EXIT
+ip link set lo up
+MIHOMO_BIN=$(command -v mihomo)
+MIHOMO_CONF_DIR=$root/server
+MIHOMO_CONF=$MIHOMO_CONF_DIR/config.yaml
+STATE_DIR=$root/state
+mkdir "$STATE_DIR" "$MIHOMO_CONF_DIR"
+state_paths
+CADDY_CONF=$root/caddy.json
+cat >"$unit_file" <<EOF
+[Service]
+NetworkNamespacePath=/proc/$$/ns/net
+ExecStart=$MIHOMO_BIN -d $MIHOMO_CONF_DIR
+ExecReload=/bin/kill -HUP \$MAINPID
+StandardOutput=null
+StandardError=null
+EOF
+# Map the production name to this run's isolated systemd unit.
+cat >"$root/systemctl" <<'EOF'
+#!/bin/bash
+[[ ${!#} == mihomo ]] || exit 1
+echo "$*" >>"$root/trace"
+exec /usr/bin/systemctl "${@:1:$#-1}" "$unit"
+EOF
+chmod +x "$root/systemctl"
+export PATH=$root:$PATH
+/usr/bin/systemctl daemon-reload
+get_public_ip() { echo 192.0.2.10; }
+start() {
+  /usr/bin/systemctl start "$unit"
+  sleep 1
+  pid=$(systemctl show -p MainPID --value mihomo)
+  [[ $pid -gt 1 ]]
+  connection_data compare
+}
+apply() {
+  local label=$1
+  echo "Testing $label"
+  cp "$MIHOMO_CONF" "$root/edited"
+  if connection_data compare >/dev/null 2>&1; then echo 'edit missed'; exit 1; fi
+  : >"$root/trace"
+  sync_connection >"$root/output" 2>&1
+  if ! grep -q '同步成功' "$root/output"; then
+    echo 'FAIL verification'
+    sort "$root/trace" | uniq -c
+    ss -Hlnptu
+    exit 1
+  fi
+  [[ $(grep -cx 'reload mihomo' "$root/trace") == 1 ]]
+  [[ $(systemctl show -p MainPID --value mihomo) == "$pid" ]]
+  [[ $(stat -c %a "$INFO_FILE") == 600 ]]
+  cmp "$MIHOMO_CONF" "$root/edited"
+  connection_data compare
+  echo "PASS $label, one reload, same PID, local nonce, YAML unchanged, saved 0600"
+}
+load_info
+PROXY=ss
+SS_PORT=16666
+SS_PASSWORD=$(new_ss_password)
+write_mihomo_config
+save_info
+start
+# No configuration values are passed in process arguments.
+rotate() {
+  python3 - "$MIHOMO_CONF" "$1" <<'PY'
+import base64, os, pathlib, sys, yaml
+path = pathlib.Path(sys.argv[1])
+doc = yaml.safe_load(path.read_bytes())
+item = doc["listeners"][0]
+if sys.argv[2] == "cipher":
+    item["cipher"] = "2022-blake3-aes-256-gcm"
+item["password"] = base64.b64encode(os.urandom(16 if "128" in item["cipher"] else 32)).decode()
+path.write_text("# preserve me\n" + yaml.safe_dump(doc))
+PY
+}
+rotate password
+apply 'SS same-port password TCP and UDP'
+sed -i 's/16666/17777/' "$MIHOMO_CONF"
+apply 'SS port TCP and UDP'
+DOMAIN=example.invalid READER_PUBLIC_PORT=443 READER_VERSION=latest
+save_info
+rotate cipher
+apply 'SS with Reader cipher and password TCP and UDP'
+[[ $READER_PUBLIC_PORT == 443 && $SS_PORT == 17777 ]]
+sed -i 's/udp: true/udp: false/' "$MIHOMO_CONF"
+apply 'SS UDP disabled'
+[[ $SS_UDP == false ]]
+SS_PORT=18888
+write_mihomo_config
+grep -q 'preserve me' "$MIHOMO_CONF"
+grep -q 'udp: false' "$MIHOMO_CONF"
+grep -q 'aes-256-gcm' "$MIHOMO_CONF"
+echo 'PASS SS management preserves cipher, UDP and comments'
+/usr/bin/systemctl stop "$unit"
+rm -f "$INFO_FILE" "$MIHOMO_CONF"
+load_info
+PROXY=vless
+DOMAIN=example.invalid READER_PUBLIC_PORT=16443 READER_VERSION=latest
+VLESS_PORT=$READER_PUBLIC_PORT
+UUID=$(new_uuid)
+generate_keys
+write_mihomo_config
+write_caddy_config
+save_info
+export XDG_DATA_HOME=$root XDG_CONFIG_HOME=$root
+cd "$root"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout key.pem -out cert.pem -days 1 -subj "/CN=$DOMAIN" -addext "subjectAltName=DNS:$DOMAIN,DNS:alt.example.invalid" 2>/dev/null
+jq '.apps.tls = {"certificates":{"load_files":[{"certificate":"cert.pem","key":"key.pem"}]}} | .apps.http.servers.reader.automatic_https.disable_certificates=true' caddy.json >local.json
+caddy run --config local.json >/dev/null 2>&1 &
+caddy_pid=$!
+start
+python3 - "$MIHOMO_CONF" <<'PY'
+import pathlib, sys, uuid, yaml
+p = pathlib.Path(sys.argv[1])
+d = yaml.safe_load(p.read_bytes())
+d["listeners"][0]["users"][0]["uuid"] = str(uuid.uuid4())
+p.write_text(yaml.safe_dump(d))
+PY
+apply 'VLESS same-port UUID'
+old_public=$PUBLIC_KEY
+python3 - "$MIHOMO_CONF" <<'PY'
+import base64, os, pathlib, sys, yaml
+p = pathlib.Path(sys.argv[1])
+d = yaml.safe_load(p.read_bytes())
+r = d["listeners"][0]["reality-config"]
+r["private-key"] = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("=")
+r["short-id"] = ["0abc1234"]
+r["server-names"] = ["alt.example.invalid"]
+p.write_text(yaml.safe_dump(d))
+PY
+apply 'VLESS key pair, short ID and SNI'
+[[ $PUBLIC_KEY != "$old_public" && $DOMAIN == example.invalid && $VLESS_SNI == alt.example.invalid ]]
+sed -i 's/flow: xtls-rprx-vision/flow: ""/' "$MIHOMO_CONF"
+apply 'VLESS empty flow'
+sed -i 's/port: 16443/port: 17443/' "$MIHOMO_CONF"
+cp "$INFO_FILE" old
+: >trace
+sync_connection >output 2>&1
+grep -q '同步失败' output
+cmp old "$INFO_FILE"
+[[ ! -s trace ]]
+echo 'PASS VLESS incompatible redirect refused before reload'
+# Simulate an operator who has already aligned the redirect.
+sed -i 's/:16443{/:17443{/' "$CADDY_CONF"
+cp "$CADDY_CONF" redirect
+apply 'VLESS shared port with matching redirect'
+cmp redirect "$CADDY_CONF"
+[[ $VLESS_PORT == 17443 && $READER_PUBLIC_PORT == 17443 && $DOMAIN == example.invalid ]]
+UUID=$(new_uuid)
+write_mihomo_config
+save_info
+connection_data compare
+kill -0 "$caddy_pid"
+echo 'PASS VLESS management preserves synced fields, Caddy unchanged'
