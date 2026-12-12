@@ -76,24 +76,27 @@ def advance(seconds):
 
 
 require = ns["require"]
-if ns["action"] == "sync":
+if ns["action"] == "sync" and mode in ("port-retry", "live-retry"):
+    replace = os.replace
+
+    def fail_once(src, dst):
+        marker = root / "injected"
+        if Path(dst) == ns["record"] and not marker.exists():
+            if mode == "port-retry":
+                require(applied.exists() and calls == 1)
+                trace("save-error")
+            marker.touch()
+            raise OSError("first write rejected")
+        replace(src, dst)
+
+    os.replace = fail_once
+
+if ns["action"] == "sync" and mode != "live-retry":
     print("suppressed stdout")
     print("suppressed stderr", file=sys.stderr)
     ns.update(run=run, local_probe=probe)
     ns["time"].monotonic = lambda: clock
     ns["time"].sleep = advance
-    if mode == "port-retry":
-        replace = os.replace
-
-        def fail_once(src, dst):
-            marker = root / "injected"
-            if Path(dst) == ns["record"] and not marker.exists():
-                require(applied.exists() and calls == 1)
-                trace("save-error")
-                marker.touch()
-                raise OSError("first write rejected")
-            replace(src, dst)
-        os.replace = fail_once
     if mode == "save":
         def fail(*args):
             raise OSError("write failure")

@@ -1079,7 +1079,7 @@ configure_ingress() {
     if [[ $component == vless && -z $PRIVATE_KEY ]]; then
       generate_keys || { print_error "生成 Reality 密钥失败"; return 1; }
     fi
-    if [[ $operation != update || ! -f $MIHOMO_CONF ]]; then
+    if [[ $operation == install || ( $operation == update && ! -f $MIHOMO_CONF ) ]]; then
       write_mihomo_config || return 1
     fi
     restart_mihomo || return 1
@@ -1099,8 +1099,8 @@ configure_ingress() {
 apply_ingress() (
   local component=$1 operation=$2 version=${3:-} snapshot file service i restored=1
   local -a files=() services=()
-  if [[ $component != reader && $component != caddy ]]; then check_saved_proxy || return 1; fi
   if [[ $component != reader && $component != caddy ]]; then
+    check_saved_proxy || return 1
     services+=(mihomo)
     files+=("$MIHOMO_CONF")
     [[ $operation == config ]] || files+=("$MIHOMO_BIN" "$MIHOMO_SERVICE")
@@ -1124,6 +1124,11 @@ apply_ingress() (
     enabled[$service]=$(systemctl is-enabled "$service" 2>/dev/null) || :
   done
 
+  # For management the first change is an atomic YAML edit. A rejected
+  # proposal needs no service recovery. Later failures still use the snapshot.
+  if [[ $operation == config && $component != reader && $component != caddy ]]; then
+    has_saved_proxy && write_mihomo_config || return 1
+  fi
   if configure_ingress "$component" "$operation" "$version"; then
     return 0
   fi
@@ -2137,10 +2142,24 @@ def patch(tree, text, settings):
     if port != settings[pkey]:
         edits.append((nodes["port"], port))
     if credential != settings[ckey]:
-        edits.append((target, json.dumps(credential)))
+        edits.append((target, credential))
     for node, value in sorted(edits, key=lambda e: e[0].start_mark.index, reverse=True):
-        text = text[:node.start_mark.index] + value + text[node.end_mark.index:]
-    return text.encode()
+        start, end = node.start_mark.index, node.end_mark.index
+        if node.style in ("|", ">"):
+            # A block's span includes its header and trailing line breaks.
+            # These validated fields are single tokens. Edit only the token.
+            body = text.index("\n", start, end) + 1
+            start = text.index(node.value, body, end)
+            end = start + len(node.value)
+        elif node is target or node.style:
+            value = json.dumps(value)
+        text = text[:start] + value + text[end:]
+
+    expected = dict(settings)
+    expected[pkey], expected[ckey] = port, credential
+    if pkey == "VLESS_PORT":
+        expected["READER_PUBLIC_PORT"] = port
+    return text.encode(), expected
 
 
 def main():
@@ -2166,9 +2185,9 @@ def main():
     if action in ("compare", "patch"):
         require(all(saved.get(k) == v for k, v in changes.items()))
         if action == "patch":
-            edited = patch(tree, text, changes)
+            edited, expected = patch(tree, text, changes)
+            require(connection(parse(edited.decode())[1], saved) == expected)
             if contents != edited:
-                connection(parse(edited.decode())[1], saved)
                 replace(config, edited, unchanged)
         return
 
@@ -2177,8 +2196,12 @@ def main():
         redirect = redirect_matches(saved, changes["VLESS_PORT"])
     pid = service_pid()
     port_key = "SS_PORT" if "SS_PORT" in changes else "VLESS_PORT"
-    if saved[port_key] != changes[port_key]:
-        require(not run("ss", "-Hlntu", "sport = :" + changes[port_key]).strip())
+    port = changes[port_key]
+    if saved[port_key] != port and run("ss", "-Hlntu", "sport = :" + port).strip():
+        # An earlier reload can have succeeded before persistence failed.
+        # Accept only this service's complete listener set, then verify again
+        # after reload, including an actual exchange with the edited credentials.
+        require(owns(pid, port, changes.get("SS_UDP") == "true"))
     run(binary, "-t", "-d", str(config.parent), timeout=15)
     unchanged()
     require(pid == service_pid())

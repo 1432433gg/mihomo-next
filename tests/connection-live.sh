@@ -77,6 +77,50 @@ apply() {
   connection_data compare
   echo "PASS $label, one reload, same PID, local nonce, YAML unchanged, saved 0600"
 }
+# Run 6 -> 1 -> 1 against systemd. Inject only the first record replacement
+# failure. The retry uses the unmodified helper and the same running process.
+retry_port() (
+  local kind=$1
+  export scenario=live-retry
+  detect_system() { OS_ID=ubuntu; }
+  python3() {
+    if [[ $3 == sync && ! -e $root/injected ]]; then
+      command python3 -IB "$repo/tests/connection-fixture.py" "${@:3}"
+    else
+      if [[ $3 == sync ]]; then
+        cmp -s "$INFO_FILE" "$root/before" || return 1
+        [[ $(systemctl show -p MainPID --value mihomo) == "$pid" ]] || return 1
+        touch "$root/first-preserved"
+      fi
+      command python3 "$@"
+    fi
+  }
+  rm -f "$root/injected" "$root/first-preserved"
+  mkdir -p "$STATE_DIR/reader"
+  echo fixture >"$READER_ENV"
+  cp "$INFO_FILE" "$root/before"
+  sha256sum "$MIHOMO_CONF" "$CADDY_CONF" "$READER_ENV" >"$root/untouched"
+  : >"$root/trace"
+  menu <<<$'6\n1\n1\n0\n0' >"$root/view" 2>"$root/errors"
+  [[ ! -s $root/errors && -f $root/injected && -f $root/first-preserved ]]
+  [[ $(grep -c '配置已变更' "$root/view") == 2 ]]
+  [[ $(grep -c '同步失败' "$root/view") == 1 && $(grep -c '同步成功' "$root/view") == 1 ]]
+  [[ $(grep -cx 'reload mihomo' "$root/trace") == 2 ]]
+  if grep -Eq '^(start|stop|restart|enable|daemon-reload)' "$root/trace"; then exit 1; fi
+  [[ $(systemctl show -p MainPID --value mihomo) == "$pid" ]]
+  sha256sum -c --status "$root/untouched"
+  load_info
+  [[ $(stat -c %a "$INFO_FILE") == 600 && $DOMAIN == example.invalid && $READER_VERSION == latest ]]
+  if [[ $kind == ss ]]; then
+    [[ $SS_PORT == 17777 && $READER_PUBLIC_PORT == 443 ]]
+  else
+    [[ $VLESS_PORT == 17777 && $READER_PUBLIC_PORT == 17777 ]]
+  fi
+  menu <<<$'6\n0\n0' >"$root/view" 2>"$root/errors"
+  if grep -q '配置已变更' "$root/view"; then exit 1; fi
+  connection_data compare
+  echo "PASS R1 live $kind 16666 -> 17777, first write failed, two reloads, same PID, verified retry, clean reopen"
+)
 load_info
 PROXY=ss
 SS_PORT=16666
@@ -109,10 +153,12 @@ cmp -s "$root/edited" "$MIHOMO_CONF"
 rm "$root/suppress"
 echo 'PASS suppressed SIGHUP with live old listener and unchanged port cannot pass new password'
 apply 'SS same-port password TCP and UDP'
-sed -i 's/16666/17777/' "$MIHOMO_CONF"
-apply 'SS port TCP and UDP'
 DOMAIN=example.invalid READER_PUBLIC_PORT=443 READER_VERSION=latest
 save_info
+write_caddy_config
+sed -i 's/port: 16666/port: 17777/' "$MIHOMO_CONF"
+retry_port ss
+load_info
 rotate cipher
 apply 'SS with Reader cipher and password TCP and UDP'
 [[ $READER_PUBLIC_PORT == 443 && $SS_PORT == 17777 ]]
@@ -129,7 +175,7 @@ echo 'PASS SS management preserves cipher, UDP and comments'
 rm -f "$INFO_FILE" "$MIHOMO_CONF"
 load_info
 PROXY=vless
-DOMAIN=example.invalid READER_PUBLIC_PORT=16443 READER_VERSION=latest
+DOMAIN=example.invalid READER_PUBLIC_PORT=16666 READER_VERSION=latest
 VLESS_PORT=$READER_PUBLIC_PORT
 UUID=$(new_uuid)
 generate_keys
@@ -166,7 +212,7 @@ apply 'VLESS key pair, short ID and SNI'
 [[ $PUBLIC_KEY != "$old_public" && $DOMAIN == example.invalid && $VLESS_SNI == alt.example.invalid ]]
 sed -i 's/flow: xtls-rprx-vision/flow: ""/' "$MIHOMO_CONF"
 apply 'VLESS empty flow'
-sed -i 's/port: 16443/port: 17443/' "$MIHOMO_CONF"
+sed -i 's/port: 16666/port: 17777/' "$MIHOMO_CONF"
 cp "$INFO_FILE" old
 : >trace
 sync_connection >output 2>&1
@@ -175,11 +221,12 @@ cmp old "$INFO_FILE"
 [[ ! -s trace ]]
 echo 'PASS VLESS incompatible redirect refused before reload'
 # Simulate an operator who has already aligned the redirect.
-sed -i 's/:16443{/:17443{/' "$CADDY_CONF"
+sed -i 's/:16666{/:17777{/' "$CADDY_CONF"
 cp "$CADDY_CONF" redirect
-apply 'VLESS shared port with matching redirect'
+retry_port vless
+load_info
 cmp redirect "$CADDY_CONF"
-[[ $VLESS_PORT == 17443 && $READER_PUBLIC_PORT == 17443 && $DOMAIN == example.invalid ]]
+[[ $VLESS_PORT == 17777 && $READER_PUBLIC_PORT == 17777 && $DOMAIN == example.invalid ]]
 UUID=$(new_uuid)
 write_mihomo_config
 save_info
