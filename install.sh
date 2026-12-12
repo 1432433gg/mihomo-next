@@ -409,7 +409,8 @@ time_sync_state() {
 STATE_KEYS=(PROXY DOMAIN VLESS_PORT UUID PRIVATE_KEY PUBLIC_KEY SS_PORT SS_PASSWORD READER_PUBLIC_PORT READER_VERSION
   SS_CIPHER SS_UDP VLESS_FLOW VLESS_SNI SHORT_ID SYNCED)
 load_info() {
-  local key value
+  local key value line
+  local -A seen=()
   for key in "${STATE_KEYS[@]}"; do printf -v "$key" '%s' ''; done
   SS_CIPHER=$DEFAULT_SS_CIPHER SS_UDP=true VLESS_FLOW=xtls-rprx-vision
   if [[ -e $STATE_DIR/info.conf ]]; then
@@ -419,8 +420,13 @@ load_info() {
   DEPLOYMENT=未安装
   [[ -e $INFO_FILE ]] || return 0
   [[ -f $INFO_FILE && ! -L $INFO_FILE ]] || return 1
-  while IFS='=' read -r key value; do
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line == *=* ]] || return 1
+    key=${line%%=*}
+    value=${line#*=}
     [[ $key =~ ^[A-Z_]+$ && " ${STATE_KEYS[*]} " == *" $key "* ]] || return 1
+    [[ -z ${seen[$key]:-} ]] || return 1
+    seen[$key]=1
     printf -v "$key" '%s' "$value"
   done <"$INFO_FILE"
   case $PROXY in
