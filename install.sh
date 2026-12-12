@@ -2176,6 +2176,9 @@ def main():
     if "VLESS_PORT" in changes and changes["VLESS_PORT"] != saved["VLESS_PORT"]:
         redirect = redirect_matches(saved, changes["VLESS_PORT"])
     pid = service_pid()
+    port_key = "SS_PORT" if "SS_PORT" in changes else "VLESS_PORT"
+    if saved[port_key] != changes[port_key]:
+        require(not run("ss", "-Hlntu", "sport = :" + changes[port_key]).strip())
     run(binary, "-t", "-d", str(config.parent), timeout=15)
     unchanged()
     require(pid == service_pid())

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fixture views and failure injection. Never dump unredacted menu output.
-set -euo pipefail
+set -Eeuo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 source "$repo/install.sh"
 umask 077
@@ -176,6 +176,7 @@ echo 'PASS formatting, quotes, EOF in Connection and read-only view'
 # Change the password without supplying it to any external command.
 SS_PASSWORD=$(new_ss_password)
 write_mihomo_config
+grep -q '# comment' "$MIHOMO_CONF"
 cp "$MIHOMO_CONF" pending
 load_info
 warning_check() {
@@ -207,7 +208,7 @@ for scenario in missing malformed duplicate ambiguous unsafe unsupported unreada
   case $scenario in
     missing) rm "$MIHOMO_CONF" ;;
     malformed) echo 'invalid: [' >>"$MIHOMO_CONF" ;;
-    duplicate) sed -i '/port: 15555/a\    port: 15556' "$MIHOMO_CONF" ;;
+    duplicate) sed -i '/^    port:/a\    port: 15556' "$MIHOMO_CONF" ;;
     ambiguous) sed -i '/^rules:/i\  - {name: second, type: shadowsocks}' "$MIHOMO_CONF" ;;
     unsafe) echo 'x: !!python/object/apply:os.system ["touch should-not-exist"]' >>"$MIHOMO_CONF" ;;
     unsupported) sed -i 's/15555/443/' "$MIHOMO_CONF" ;;
@@ -220,6 +221,7 @@ for scenario in missing malformed duplicate ambiguous unsafe unsupported unreada
     validate-edit|concurrent) echo '# concurrent edit' >>user-file ;;
     record-edit) echo 'SHORT_ID=' >>expected-record ;;
   esac
+  echo "Checking $scenario"
   attempt 失败
   [[ ! -e should-not-exist ]]
   cmp -s expected-record "$INFO_FILE"
