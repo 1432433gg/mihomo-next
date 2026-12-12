@@ -4,7 +4,7 @@ services:
     container_name: reader-next
     restart: unless-stopped
     ports:
-      - 127.0.0.1:{{READER_PORT}}:{{READER_PORT}}
+      - 127.0.0.1:{{READER_PORT}}:8080
     volumes:
       - reader-data:/app/storage
     env_file:

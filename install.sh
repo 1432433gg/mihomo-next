@@ -584,9 +584,6 @@ install_mihomo() {
 
 write_mihomo_service() {
   render_template mihomo/mihomo.service "$MIHOMO_SERVICE" || return 1
-  # Go may open a dual-stack socket for 0.0.0.0. Scope this to Mihomo only.
-  mkdir -p "$MIHOMO_SERVICE.d" || return 1
-  printf '[Service]\nRestrictAddressFamilies=~AF_INET6\n' >"$MIHOMO_SERVICE.d/10-mihomo-next-ipv4.conf" || return 1
   systemctl daemon-reload
 }
 
@@ -720,7 +717,7 @@ write_caddy_service() {
 }
 
 write_caddy_config() {
-  local suffix="" listen="tcp4/:$READER_PUBLIC_PORT"
+  local suffix="" listen=":$READER_PUBLIC_PORT"
   [[ $PROXY != vless ]] || listen="127.0.0.1:$CADDY_TLS_PORT"
   [[ $READER_PUBLIC_PORT == 443 ]] || suffix=":$READER_PUBLIC_PORT"
   render_template caddy/caddy.json "$CADDY_CONF" DOMAIN="$DOMAIN" \
@@ -1063,7 +1060,7 @@ apply_ingress() (
   if [[ $component != reader && $component != caddy ]]; then
     services+=(mihomo)
     files+=("$MIHOMO_CONF")
-    [[ $operation == config ]] || files+=("$MIHOMO_BIN" "$MIHOMO_SERVICE" "$MIHOMO_SERVICE.d/10-mihomo-next-ipv4.conf")
+    [[ $operation == config ]] || files+=("$MIHOMO_BIN" "$MIHOMO_SERVICE")
   fi
   if [[ $component != ss && $component != mihomo ]]; then
     services+=(caddy)

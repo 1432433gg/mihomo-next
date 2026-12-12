@@ -11,17 +11,17 @@ fail() { echo "FAIL $entry $name: $*" >&2; cat "$root/output" "$calls" >&2; exit
 has() { grep -Fq -- "$1" "$2"; }
 reset() {
   name=$1
-  local host=$root/$entry-$name
+  local host=$root/$entry-$name/etc
   mkdir -p "$host"
   STATE_DIR=$host/mihomo-next
   state_paths
   MIHOMO_CONF_DIR=$host/mihomo
   MIHOMO_CONF=$MIHOMO_CONF_DIR/config.yaml
-  MIHOMO_SERVICE=$host/mihomo.service
+  MIHOMO_SERVICE=$host/systemd/system/mihomo.service
   MIHOMO_BIN=$host/mihomo-bin
   CADDY_CONF_DIR=$host/caddy
   CADDY_CONF=$CADDY_CONF_DIR/caddy.json
-  CADDY_SERVICE=$host/caddy.service
+  CADDY_SERVICE=$host/systemd/system/caddy.service
   CADDY_BIN=$host/caddy-bin
   CADDY_DATA=$host/certificates
   calls=$root/calls
@@ -36,13 +36,13 @@ reset() {
 
 is_root() { :; }
 detect_system() { OS_ID=$fixture_os; OS_CODENAME=bookworm; }
-install_deps() { :; }
+install_deps() { echo install-deps >>"$calls"; }
 domain_check() { [[ $DOMAIN == example.invalid ]]; }
 configure_chrony() { echo sync >>"$calls"; configure_chrony_file "$root/chrony"; }
 disable_firewall() { :; }
 install_docker() { echo docker-install >>"$calls"; }
-install_mihomo() { echo install-mihomo >>"$calls"; }
-install_caddy() { echo install-caddy >>"$calls"; }
+install_mihomo() { echo "install-mihomo $*" >>"$calls"; }
+install_caddy() { echo "install-caddy $*" >>"$calls"; }
 check_caddy_config() { [[ ! -f $root/fail-caddy ]]; }
 check_mihomo_config() { :; }
 systemctl() { echo "$*" >>"$calls"; }
@@ -196,10 +196,50 @@ mock_compose() {
 
 
 
+record_files() {
+  local dir=${STATE_DIR%/*}
+  [[ $(uname -s) == Linux ]] || return 0
+  echo "=== files $name ==="
+  (cd "$dir" && find . -mindepth 1 ! -name '*.tag' ! -name '*.container' -exec stat -c '%a %n' {} + | sort)
+  [[ $(stat -c %a "$STATE_DIR") == 700 && $(stat -c %a "$INFO_FILE") == 600 ]]
+  if [[ -d $dir/systemd/system ]]; then
+    [[ -z $(find "$dir/systemd/system" -mindepth 1 -type d -print -quit) ]]
+  fi
+}
+
+trace_action() {
+  local input=$1
+  echo "=== $name input ${input//$'\n'/ /} ==="
+  sed 's/^/call /' "$calls"
+  printf 'downloads:'
+  sort "$downloads" | xargs -r printf ' %s'
+  echo
+}
+
+# Compare only generated files. All credentials here are deterministic fixtures.
+config_snapshot() {
+  local file
+  for file in "$MIHOMO_CONF" "$CADDY_CONF" "$COMPOSE_FILE" "$READER_ENV"; do
+    if [[ -f $file ]]; then
+      echo "[$(basename "$file")]"
+      cat "$file"
+    fi
+  done
+}
+
 run_ok() {
   : >"$calls"
   : >"$downloads"
+  if [[ $entry == menu && $1 == 4* ]]; then config_snapshot >"$root/pre"; fi
   menu <<<"$1" >"$root/output" 2>&1 || fail "menu $1"
+  trace_action "$1"
+  if [[ $entry == menu && $1 == 4* ]]; then
+    config_snapshot >"$root/post"
+    diff -U0 "$root/pre" "$root/post" || [[ $? == 1 ]]
+  fi
+  case ${1:0:1} in
+    1|2|3) record_files ;;
+  esac
 }
 run_fail() {
   : >"$calls"
@@ -235,6 +275,7 @@ unchanged() {
   run_fail "$1"
   after=$(fingerprint)
   [[ $before == "$after" && ! -s $calls && ! -s $downloads ]] || fail "mutation on refusal $1"
+  tail -n 1 "$root/output"
   echo "refused $name $1 before=$before after=$after"
 }
 check_management() {
@@ -292,15 +333,12 @@ for name in vless ss reader; do
     reader) choice=3; label=Reader
       run_ok $'3\nexample.invalid\n'
       requests "$common" "${reader[@]}"
-      has 'tcp4/:443' "$CADDY_CONF"
+      has '"listen": [":443"]' "$CADDY_CONF"
       [[ ! -e $MIHOMO_CONF ]]
       unchanged 1 ;;
   esac
   if [[ $name != reader ]]; then
     cmp "$repo/mihomo/mihomo.service" "$MIHOMO_SERVICE"
-    has 'RestrictAddressFamilies=~AF_INET6' "$MIHOMO_SERVICE.d/10-mihomo-next-ipv4.conf"
-  else
-    [[ ! -e $MIHOMO_SERVICE.d ]]
   fi
   cp "$INFO_FILE" "$root/expected"
   run_ok "$choice"
@@ -337,7 +375,7 @@ for name in vless ss reader; do
       requests "${ss[@]}"
       if grep -Eq 'restart caddy|compose up' "$calls"; then fail 'restarted Reader'; fi ;;
   esac
-  if grep -Eq 'sync|docker-install' "$calls"; then fail 'repeated setup'; fi
+  if grep -Eq 'sync|docker-install|install-deps' "$calls"; then fail 'repeated setup'; fi
   unchanged 1
 done
 
@@ -348,17 +386,23 @@ check_management "${ss_items[@]}" '修改 Reader 端口（当前 443）' "$cert_
 has 'Shadowsocks 2022 + Reader' "$root/output"
 has '密码：' "$root/output"
 has 'https://example.invalid' "$root/output"
+cp "$CADDY_CONF" "$root/caddy-before"
+cp "$COMPOSE_FILE" "$root/compose-before"
 run_ok $'4\n1\nAAAAAAAAAAAAAAAAAAAAAA=='
 requests mihomo/shadowsocks-2022.yaml
 has 'AAAAAAAAAAAAAAAAAAAAAA==' "$INFO_FILE"
 run_ok $'4\n2\n15555'
 requests mihomo/shadowsocks-2022.yaml
 has '15555' "$MIHOMO_CONF"
+cmp "$CADDY_CONF" "$root/caddy-before"
+cmp "$COMPOSE_FILE" "$root/compose-before"
+cp "$MIHOMO_CONF" "$root/ss-before"
 run_ok $'4\n3\n5443'
 requests caddy/caddy.json
-has 'tcp4/:5443' "$CADDY_CONF"
+has '"listen": [":5443"]' "$CADDY_CONF"
 has 'host}:5443' "$CADDY_CONF"
-has '15555' "$MIHOMO_CONF"
+cmp "$MIHOMO_CONF" "$root/ss-before"
+cmp "$COMPOSE_FILE" "$root/compose-before"
 run_ok 5
 has 'https://example.invalid:5443' "$root/output"
 requests
@@ -371,9 +415,12 @@ requests
 run_ok $'4\n6\n2.11.9'
 requests caddy/caddy.json
 (
-  update_docker() { echo 'docker update'; }
-  run_ok $'4\n7'
-  has 'docker update' "$root/output"
+  apt_update() { echo apt-update >>"$calls"; }
+  dpkg-query() { [[ $3 == docker-ce || $3 == docker-ce-cli ]] && echo installed; }
+  apt-get() { echo "apt-get $*" >>"$calls"; }
+  run_ok $'4\n7\n'
+  has 'install --only-upgrade --no-remove docker-ce docker-ce-cli' "$calls"
+  has 'enable --now docker' "$calls"
   requests
 )
 run_ok $'4\n8\n1.2.1'
@@ -387,6 +434,7 @@ for port in 80 8080 5443; do
   reset "conflict-$port"
   busy=$port
   run_fail $'3\nexample.invalid\n5443'
+  tail -n 1 "$root/output"
   [[ ! -e $STATE_DIR && ! -s $calls && ! -s $downloads ]]
 done
 reset archive
@@ -486,6 +534,7 @@ for entry in plugin standalone; do
   has 'reader-next:1.2.1' "$COMPOSE_FILE"
   has 'webview-next:1.1.2' "$COMPOSE_FILE"
   run_ok 5
+  capture webview
   has 'WebView：' "$root/output"
   if [[ $(uname -s) == Linux ]]; then
     stat -c '%a %n' "$STATE_DIR" "$INFO_FILE" "$TOKEN_FILE"

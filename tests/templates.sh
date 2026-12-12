@@ -11,7 +11,16 @@ for path in mihomo/{vless-reality.yaml,shadowsocks-2022.yaml,mihomo.service} \
   webview/{docker-compose.webview.yaml,webview-seccomp.json} system/{chrony-google.conf,apt-archive.list}; do
   [[ -s $repo/$path ]] || { echo "Missing $path"; exit 1; }
 done
-if grep -E '8443|8080|2022-blake3-aes-128-gcm' "$repo"/{reader,webview}/*.yaml "$repo"/mihomo/*.yaml "$repo/caddy/caddy.json"; then exit 1; fi
+for file in "$repo"/{reader,webview}/*.yaml; do
+  grep -Fxq '      - 127.0.0.1:{{READER_PORT}}:8080' "$file"
+  if sed '/^      - 127\.0\.0\.1:{{READER_PORT}}:8080$/d' "$file" | grep -E '8443|8080|2022-blake3-aes-128-gcm'; then exit 1; fi
+done
+grep -Fxq 'SERVER_PORT=8080' "$repo/reader/reader.env"
+if grep -E '8443|8080|2022-blake3-aes-128-gcm' "$repo"/mihomo/*.yaml "$repo/caddy/caddy.json"; then exit 1; fi
+for file in "$repo"/mihomo/*.yaml; do
+  grep -Fxq 'ipv6: false' "$file"
+  grep -Fxq '    listen: 0.0.0.0' "$file"
+done
 if grep -Eq 'stage_webview|stage_compose_image|webview_attachment_network' "$repo/install.sh"; then exit 1; fi
 STATE_DIR=$root/state
 state_paths
@@ -48,8 +57,10 @@ for PROXY in ss vless ''; do
     fi
     if [[ $PROXY != ss ]]; then
       write_caddy_config
-      if [[ $PROXY == vless ]]; then listen=127.0.0.1:8443; else listen=tcp4/:$port; fi
-      grep -Fq "\"$listen\"" "$CADDY_CONF"
+      if [[ $PROXY == vless ]]; then listen=127.0.0.1:8443; else listen=:$port; fi
+      grep -Fq '"listen": [":80"]' "$CADDY_CONF"
+      grep -Fq "\"listen\": [\"$listen\"]" "$CADDY_CONF"
+      grep -Fq '"module": "acme"' "$CADDY_CONF"
       grep -Fq 'max-age=31536000"' "$CADDY_CONF"
       grep -Fq '127.0.0.1:8080' "$CADDY_CONF"
       if [[ $port == 443 ]]; then grep -Fq 'host}{http.request.uri}' "$CADDY_CONF"

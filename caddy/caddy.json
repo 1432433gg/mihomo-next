@@ -18,7 +18,7 @@
     "http": {
       "servers": {
         "redirect": {
-          "listen": ["tcp4/:80"],
+          "listen": [":80"],
           "routes": [{
             "handle": [{
               "handler": "static_response",
