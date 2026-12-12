@@ -12,6 +12,8 @@ root = Path(os.environ["root"])
 cfg = ns["config"]
 clock = 0
 calls = 0
+applied = root / "applied"
+port = "17777" if mode.startswith("port-") else "15555"
 
 
 def trace(label):
@@ -28,11 +30,26 @@ def run(*cmd, **options):
             require(mode != "stopped")
         if cmd[1] == "reload":
             require(mode != "reload-error")
+            if mode.startswith("port-"):
+                applied.touch()
         return b"123"
     if cmd[0] == "ss":
+        if cmd[1] == "-Hlntu":
+            busy = applied.exists()
+            trace("busy" if busy else "free")
+            return b"occupied" if busy else b""
         trace(cmd[2])
-        owner = "456" if mode == "other-owner" else "123"
-        return ('LISTEN 0 128 *:15555 *:* users:(("mihomo",pid=%s,fd=9))' % owner).encode()
+        if cmd[2] == "-u" and (mode == "port-no-udp" or (root / "vless").exists()):
+            return b""
+        if cmd[2] == "-t" and mode == "port-no-tcp":
+            return b""
+        owner = "456" if mode in ("other-owner", "port-foreign") else "123"
+        owners = '("mihomo",pid=%s,fd=9)' % owner
+        if mode == "port-ambiguous":
+            owners += ',("other",pid=456,fd=7)'
+        if mode == "port-unknown":
+            owners = ""
+        return ('LISTEN 0 128 *:%s *:* users:(%s)' % (port, owners)).encode()
     require(cmd == (ns["binary"], "-t", "-d", str(cfg.parent)))
     trace("validate")
     require(mode != "bad-check")
@@ -45,12 +62,12 @@ def probe(settings):
     global calls
     calls += 1
     trace("probe")
-    require(settings["SS_PORT"] == "15555")
+    require((settings.get("SS_PORT") or settings.get("VLESS_PORT")) == port)
     if mode == "concurrent":
         cfg.write_bytes(cfg.read_bytes() + b"# concurrent edit\n")
     if mode == "record-edit":
         ns["record"].write_bytes(ns["record"].read_bytes() + b"SHORT_ID=\n")
-    return mode != "unchanged" and (mode != "delay" or calls > 2)
+    return mode not in ("unchanged", "port-stale") and (mode != "delay" or calls > 2)
 
 
 def advance(seconds):
@@ -65,6 +82,18 @@ if ns["action"] == "sync":
     ns.update(run=run, local_probe=probe)
     ns["time"].monotonic = lambda: clock
     ns["time"].sleep = advance
+    if mode == "port-retry":
+        replace = os.replace
+
+        def fail_once(src, dst):
+            marker = root / "injected"
+            if Path(dst) == ns["record"] and not marker.exists():
+                require(applied.exists() and calls == 1)
+                trace("save-error")
+                marker.touch()
+                raise OSError("first write rejected")
+            replace(src, dst)
+        os.replace = fail_once
     if mode == "save":
         def fail(*args):
             raise OSError("write failure")
