@@ -43,6 +43,7 @@ cat >"$root/systemctl" <<'EOF'
 #!/bin/bash
 [[ ${!#} == mihomo ]] || exit 1
 echo "$*" >>"$root/trace"
+if [[ $1 == reload && -e $root/suppress ]]; then exit 0; fi
 exec /usr/bin/systemctl "${@:1:$#-1}" "$unit"
 EOF
 chmod +x "$root/systemctl"
@@ -72,7 +73,7 @@ apply() {
   [[ $(grep -cx 'reload mihomo' "$root/trace") == 1 ]]
   [[ $(systemctl show -p MainPID --value mihomo) == "$pid" ]]
   [[ $(stat -c %a "$INFO_FILE") == 600 ]]
-  cmp "$MIHOMO_CONF" "$root/edited"
+  cmp -s "$MIHOMO_CONF" "$root/edited"
   connection_data compare
   echo "PASS $label, one reload, same PID, local nonce, YAML unchanged, saved 0600"
 }
@@ -97,6 +98,16 @@ path.write_text("# preserve me\n" + yaml.safe_dump(doc))
 PY
 }
 rotate password
+cp "$INFO_FILE" "$root/before"
+cp "$MIHOMO_CONF" "$root/edited"
+touch "$root/suppress"
+sync_connection >"$root/output" 2>&1
+grep -q '同步失败' "$root/output"
+cmp -s "$root/before" "$INFO_FILE"
+cmp -s "$root/edited" "$MIHOMO_CONF"
+[[ $(systemctl show -p MainPID --value mihomo) == "$pid" ]]
+rm "$root/suppress"
+echo 'PASS suppressed SIGHUP with live old listener and unchanged port cannot pass new password'
 apply 'SS same-port password TCP and UDP'
 sed -i 's/16666/17777/' "$MIHOMO_CONF"
 apply 'SS port TCP and UDP'

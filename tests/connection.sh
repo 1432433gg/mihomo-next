@@ -184,6 +184,11 @@ warning_check() {
   [[ $(<plain) == *"$SS_PASSWORD"* && ! -s calls ]]
 }
 warning_check
+if menu <<<$'4\n2\n16666' >"$out" 2>&1; then exit 1; fi
+cmp -s old "$INFO_FILE"
+cmp -s pending "$MIHOMO_CONF"
+[[ ! -s calls ]]
+echo 'PASS management refuses pending edits before service changes'
 # Directly compare both streams, including colors and the absence of diagnostics.
 attempt() {
   local result=$1 color=$Red
@@ -237,11 +242,12 @@ scenario=delay
 # Replace the YAML between display and selection, without closing the menu.
 (
   read() {
-    if [[ ${!#} == selection && ! -e swapped ]]; then
+    builtin read "$@" || return 1
+    if [[ ${!#} == selection && $selection == 1 && ! -e swapped ]]; then
       cp pending "$MIHOMO_CONF"
       touch swapped
     fi
-    builtin read "$@"
+    return 0
   }
   view $'6\nbad\n1\n0\n0'
 )

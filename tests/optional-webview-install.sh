@@ -50,7 +50,18 @@ port_in_use() { [[ $1 == "$busy" ]]; }
 get_public_ip() { echo 192.0.2.10; }
 new_ss_password() { echo AAECAwQFBgcICQoLDA0ODw==; }
 new_uuid() { echo 11111111-1111-4111-8111-111111111111; }
-generate_keys() { PRIVATE_KEY=test-private; PUBLIC_KEY=test-public; }
+generate_keys() {
+  read -r PRIVATE_KEY PUBLIC_KEY < <(command python3 -IB - <<'PY'
+import base64
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PrivateFormat, PublicFormat, NoEncryption
+k = X25519PrivateKey.generate()
+def enc(v):
+    return base64.urlsafe_b64encode(v).decode().rstrip("=")
+print(enc(k.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())), enc(k.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)))
+PY
+)
+}
 wait_for_cert() { :; }
 flock() { [[ "$*" == '-x 9' ]]; }
 sleep() { :; }
@@ -231,7 +242,7 @@ run_ok() {
   : >"$calls"
   : >"$downloads"
   if [[ $entry == menu && $1 == 4* ]]; then config_snapshot >"$root/pre"; fi
-  menu <<<"$1" >"$root/output" 2>&1 || fail "menu $1"
+  menu <<<"$1" >"$root/output" 2>&1 || fail "menu ${1:0:1}"
   trace_action "$1"
   if [[ $entry == menu && $1 == 4* ]]; then
     config_snapshot >"$root/post"
@@ -244,7 +255,7 @@ run_ok() {
 run_fail() {
   : >"$calls"
   : >"$downloads"
-  if menu <<<"$1" >"$root/output" 2>&1; then fail "accepted $1"; fi
+  if menu <<<"$1" >"$root/output" 2>&1; then fail "accepted ${1:0:1}"; fi
 }
 requests() {
   printf '%s: ' "$name"
@@ -352,12 +363,12 @@ for name in vless ss reader; do
     vless)
       check_management '修改 UUID' '修改端口（当前 443，VLESS 和 Reader 共用）' "$cert_item" "$mihomo_item" "${reader_items[@]}"
       ! has 'UUID：' "$root/output" || fail 'status credentials'
-      run_ok $'4\n1\n22222222-2222-4222-8222-222222222222'
-      requests mihomo/vless-reality.yaml
+      run_ok $'4\n10\n\n1\n22222222-2222-4222-8222-222222222222'
+      requests
       has '22222222-2222' "$MIHOMO_CONF"
       if has 'restart caddy' "$calls"; then fail 'UUID restarted caddy'; fi
       run_ok $'4\n2\n10443'
-      requests mihomo/vless-reality.yaml caddy/caddy.json
+      requests caddy/caddy.json
       has '10443' "$MIHOMO_CONF"
       has 'host}:10443' "$CADDY_CONF"
       continue ;;
@@ -389,10 +400,10 @@ if grep -Eq '密码：|https://example.invalid' "$root/output"; then fail 'statu
 cp "$CADDY_CONF" "$root/caddy-before"
 cp "$COMPOSE_FILE" "$root/compose-before"
 run_ok $'4\n1\nAAAAAAAAAAAAAAAAAAAAAA=='
-requests mihomo/shadowsocks-2022.yaml
+requests
 has 'AAAAAAAAAAAAAAAAAAAAAA==' "$INFO_FILE"
 run_ok $'4\n2\n15555'
-requests mihomo/shadowsocks-2022.yaml
+requests
 has '15555' "$MIHOMO_CONF"
 cmp "$CADDY_CONF" "$root/caddy-before"
 cmp "$COMPOSE_FILE" "$root/compose-before"

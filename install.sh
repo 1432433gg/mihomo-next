@@ -407,7 +407,7 @@ time_sync_state() {
 
 # Read only known keys as data. Never execute a saved configuration.
 STATE_KEYS=(PROXY DOMAIN VLESS_PORT UUID PRIVATE_KEY PUBLIC_KEY SS_PORT SS_PASSWORD READER_PUBLIC_PORT READER_VERSION
-  SS_CIPHER SS_UDP VLESS_FLOW VLESS_SNI SHORT_ID SYNCED)
+  SS_CIPHER SS_UDP VLESS_FLOW VLESS_SNI SHORT_ID)
 load_info() {
   local key value line
   local -A seen=()
@@ -469,7 +469,8 @@ show_info() {
     esac
   fi
   if [[ $PROXY == ss ]]; then
-    ip=$(get_public_ip 4 || get_public_ip 6 || :)
+    if [[ ${1:-} == sections ]]; then ip=$connection_ip
+    else ip=$(get_public_ip 4 || get_public_ip 6 || :); fi
     [[ $SS_UDP != false ]] || udp=关闭
     echo -e "地址（IP）：${Blue}${ip:-获取失败，请填服务器的 IP}${Font}"
     echo -e "端口：${Blue}${SS_PORT}${Font}"
@@ -610,8 +611,20 @@ write_mihomo_service() {
   systemctl daemon-reload
 }
 
+# Management must not apply or discard pending edits, even on a 1.2.0 record.
+has_saved_proxy() {
+  [[ -f $INFO_FILE ]] && grep -Eq '^PROXY=(ss|vless)$' "$INFO_FILE"
+}
+
+check_saved_proxy() {
+  if has_saved_proxy && ! connection_data compare >/dev/null 2>&1; then
+    print_error "请先检查配置和依赖，并在 Connection 中同步"
+    return 1
+  fi
+}
+
 write_mihomo_config() {
-  if [[ ${SYNCED:-} == 1 ]]; then
+  if has_saved_proxy; then
     local port=$SS_PORT value=$SS_PASSWORD
     if [[ $PROXY == vless ]]; then port=$VLESS_PORT; value=$UUID; fi
     connection_data patch 3<<<"$port"$'\n'"$value" >/dev/null 2>&1 || { print_error "请检查配置并在 Connection 中同步"; return 1; }
@@ -1086,6 +1099,7 @@ configure_ingress() {
 apply_ingress() (
   local component=$1 operation=$2 version=${3:-} snapshot file service i restored=1
   local -a files=() services=()
+  if [[ $component != reader && $component != caddy ]]; then check_saved_proxy || return 1; fi
   if [[ $component != reader && $component != caddy ]]; then
     services+=(mihomo)
     files+=("$MIHOMO_CONF")
@@ -1216,6 +1230,7 @@ install_deployment() {
 
   mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR" || return 1
   if (( initial || reinstall )); then install_deps || return 1; fi
+  if (( reinstall )) && [[ $requested == vless ]]; then check_saved_proxy || return 1; fi
   if [[ $requested != ss ]]; then domain_check || return 1; fi
   if (( initial )); then disable_firewall; fi
   if (( initial || reinstall )); then configure_chrony || return 1; fi
@@ -2132,6 +2147,7 @@ def main():
     os.umask(0o077)
     original, contents = read(record), read(config)
     saved = fields(original)
+    stored = saved.copy()
     saved.setdefault("SS_CIPHER", default_cipher)
     saved.setdefault("SS_UDP", "true")
     saved.setdefault("VLESS_FLOW", "xtls-rprx-vision")
@@ -2165,9 +2181,8 @@ def main():
     require(pid == service_pid())
     run("systemctl", "reload", "mihomo", timeout=10)
     verify(pid, changes)
-    saved.update(changes)
-    saved["SYNCED"] = "1"
-    data = "".join(k + "=" + v + "\n" for k, v in saved.items()).encode()
+    stored.update(changes)
+    data = "".join(k + "=" + v + "\n" for k, v in stored.items()).encode()
     replace(record, data, unchanged)
 
 
@@ -2186,7 +2201,8 @@ sync_connection() {
 }
 
 connection_menu() {
-  local selection
+  local selection connection_ip=""
+  if [[ $PROXY == ss ]]; then connection_ip=$(get_public_ip 4 || get_public_ip 6 || :); fi
   while :; do
     echo "—————— 查看 Connection ——————"
     deployment_line
