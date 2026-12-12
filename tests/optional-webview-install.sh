@@ -296,6 +296,12 @@ for name in vless ss reader; do
       [[ ! -e $MIHOMO_CONF ]]
       unchanged 1 ;;
   esac
+  if [[ $name != reader ]]; then
+    cmp "$repo/mihomo/mihomo.service" "$MIHOMO_SERVICE"
+    has 'RestrictAddressFamilies=~AF_INET6' "$MIHOMO_SERVICE.d/10-mihomo-next-ipv4.conf"
+  else
+    [[ ! -e $MIHOMO_SERVICE.d ]]
+  fi
   cp "$INFO_FILE" "$root/expected"
   run_ok "$choice"
   cmp "$root/expected" "$INFO_FILE"

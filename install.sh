@@ -584,6 +584,9 @@ install_mihomo() {
 
 write_mihomo_service() {
   render_template mihomo/mihomo.service "$MIHOMO_SERVICE" || return 1
+  # Go may open a dual-stack socket for 0.0.0.0. Scope this to Mihomo only.
+  mkdir -p "$MIHOMO_SERVICE.d" || return 1
+  printf '[Service]\nRestrictAddressFamilies=~AF_INET6\n' >"$MIHOMO_SERVICE.d/10-mihomo-next-ipv4.conf" || return 1
   systemctl daemon-reload
 }
 
@@ -1060,7 +1063,7 @@ apply_ingress() (
   if [[ $component != reader && $component != caddy ]]; then
     services+=(mihomo)
     files+=("$MIHOMO_CONF")
-    [[ $operation == config ]] || files+=("$MIHOMO_BIN" "$MIHOMO_SERVICE")
+    [[ $operation == config ]] || files+=("$MIHOMO_BIN" "$MIHOMO_SERVICE" "$MIHOMO_SERVICE.d/10-mihomo-next-ipv4.conf")
   fi
   if [[ $component != ss && $component != mihomo ]]; then
     services+=(caddy)

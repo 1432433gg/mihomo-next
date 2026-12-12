@@ -38,6 +38,8 @@ Install or update WebView through item 4 with a compatible Reader image. The ful
 | `webview/docker-compose.webview.yaml`, `webview/webview-seccomp.json` | The paired file replaces `reader/docker-compose.yaml` under the state directory. The profile is `/etc/mihomo-next/webview/webview-seccomp.json`. |
 | `system/chrony-google.conf`, `system/apt-archive.list` | Managed chrony block and, only when needed on Debian 10/11, `/etc/apt/sources.list`. |
 
+The installer also writes `/etc/systemd/system/mihomo.service.d/10-mihomo-next-ipv4.conf` to restrict IPv6 sockets for Mihomo. This leaves the system-wide IPv6 setting unchanged.
+
 The state directory `/etc/mihomo-next` has mode 700. Its `deployment.conf` (600) stores deployment settings and credentials. The optional `webview/verification.env` (600) stores the shared token and `webview/version` records the last successful WebView version.
 
 ## Verification
