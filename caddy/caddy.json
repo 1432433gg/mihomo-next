@@ -17,8 +17,8 @@
   "apps": {
     "http": {
       "servers": {
-        "srvh1": {
-          "listen": [":80"],
+        "redirect": {
+          "listen": ["tcp4/:80"],
           "routes": [{
             "handle": [{
               "handler": "static_response",
@@ -29,8 +29,8 @@
             }]
           }]
         },
-        "srvh2": {
-          "listen": ["127.0.0.1:8443"],
+        "reader": {
+          "listen": ["{{LISTEN}}"],
           "routes": [{
               "match": [{
                 "host": ["{{DOMAIN}}"]
@@ -38,12 +38,12 @@
               "handle": [{
                 "handler": "reverse_proxy",
                 "upstreams": [{
-                  "dial": "127.0.0.1:8080"
+                  "dial": "127.0.0.1:{{READER_PORT}}"
                 }],
                 "headers": {
                   "response": {
                     "set": {
-                      "Strict-Transport-Security": ["max-age=31536000; includeSubDomains"]
+                      "Strict-Transport-Security": ["max-age=31536000"]
                     }
                   }
                 }

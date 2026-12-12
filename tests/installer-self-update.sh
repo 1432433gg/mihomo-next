@@ -2,8 +2,8 @@
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
-baseline=8085b9fd67a16a35a410bebff36927cf8952003c
-scratch=$(mktemp -d)
+baseline=8318bcc90e07ba72e7299e01d6a740377563dc6f
+export scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 export SELF_UPDATE_INSTALLER="$scratch/install.sh"
 export SELF_UPDATE_DOWNLOAD="$repo/install.sh"
@@ -11,8 +11,8 @@ export SELF_UPDATE_TRACE="$scratch/trace"
 export SELF_UPDATE_URL="https://raw.githubusercontent.com/1432433gg/mihomo-next/main/install.sh"
 
 git -C "$repo" show "$baseline:install.sh" >"$SELF_UPDATE_INSTALLER"
-grep -Fx 'SCRIPT_VERSION="1.1.1"' "$SELF_UPDATE_INSTALLER"
-grep -Fx 'SCRIPT_VERSION="1.1.2"' "$SELF_UPDATE_DOWNLOAD"
+grep -Fx 'SCRIPT_VERSION="1.1.2"' "$SELF_UPDATE_INSTALLER"
+grep -Fx 'SCRIPT_VERSION="1.2.0"' "$SELF_UPDATE_DOWNLOAD"
 [[ ! -e $scratch/.git ]]
 
 cat >"$scratch/host-fixture.sh" <<'FIXTURE'
@@ -22,6 +22,9 @@ if [[ $0 == "$SELF_UPDATE_INSTALLER" ]]; then
   configure_fixture_host() {
     [[ $1 == 'menu "$@"' ]] || return 0
     trap - DEBUG
+    STATE_DIR=$scratch/state
+    if declare -F state_paths >/dev/null; then state_paths; fi
+    flock() { :; }
     is_root() { :; }
     detect_system() { OS_ID=debian; }
     printf 'launch %s\n' "$SCRIPT_VERSION" >>"$SELF_UPDATE_TRACE"
@@ -52,22 +55,22 @@ run_upgrade() {
   fi
 }
 
-run_upgrade $'3\n0' upgrade.log
+run_upgrade 3 upgrade.log
 cmp "$SELF_UPDATE_INSTALLER" "$SELF_UPDATE_DOWNLOAD"
-grep -F '已从 1.1.1 升级到 1.1.2' upgrade.log
-grep -F '[1.1.2]' upgrade.log
-printf 'launch 1.1.1\ndownload %s\nreplace %s\nlaunch 1.1.2\n' \
+grep -F '已从 1.1.2 升级到 1.2.0' upgrade.log
+grep -F '[1.2.0]' upgrade.log
+printf 'launch 1.1.2\ndownload %s\nreplace %s\nlaunch 1.2.0\n' \
   "$SELF_UPDATE_URL" "$SELF_UPDATE_INSTALLER" >expected
 diff -u expected "$SELF_UPDATE_TRACE"
 
 : >"$SELF_UPDATE_TRACE"
-run_upgrade 3 current.log
+run_upgrade 0 current.log
 cmp "$SELF_UPDATE_INSTALLER" "$SELF_UPDATE_DOWNLOAD"
-grep -F '[1.1.2]' current.log
-grep -F '已是最新版本 1.1.2' current.log
-printf 'launch 1.1.2\ndownload %s\n' "$SELF_UPDATE_URL" >expected
+grep -F '[1.2.0]' current.log
+grep -F '已是最新版本 1.2.0' current.log
+printf 'launch 1.2.0\ndownload %s\n' "$SELF_UPDATE_URL" >expected
 diff -u expected "$SELF_UPDATE_TRACE"
 
 printf 'Requested URL: %s\n' "$SELF_UPDATE_URL"
 sha256sum "$SELF_UPDATE_INSTALLER" "$SELF_UPDATE_DOWNLOAD"
-printf 'PASS AC-08 exact standalone upgrade, relaunch, and same-version no replacement\n'
+printf 'PASS AC-14 exact standalone upgrade, relaunch, and same-version no replacement\n'

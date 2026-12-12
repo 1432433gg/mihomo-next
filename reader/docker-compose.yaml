@@ -2,9 +2,9 @@ services:
   reader:
     image: ghcr.io/1432433gg/reader-next:{{READER_VERSION}}
     container_name: reader-next
-    restart: always
+    restart: unless-stopped
     ports:
-      - 127.0.0.1:8080:8080
+      - 127.0.0.1:{{READER_PORT}}:{{READER_PORT}}
     volumes:
       - reader-data:/app/storage
     env_file:

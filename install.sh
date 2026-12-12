@@ -1,19 +1,26 @@
 #!/usr/bin/env bash
 #
-# Mihomo + Reality + Caddy + Reader 一键安装脚本
+# Mihomo Next 一键安装脚本
 # https://github.com/1432433gg/mihomo-next
 #
 # 用法：
 #   wget -N https://raw.githubusercontent.com/1432433gg/mihomo-next/main/install.sh && chmod +x install.sh && ./install.sh
 #
 
-SCRIPT_VERSION="1.1.2"
+SCRIPT_VERSION="1.2.0"
 
 # ─── 路径 ───
 STATE_DIR=/etc/mihomo-next
-INFO_FILE=$STATE_DIR/info.conf
-COMPOSE_FILE=$STATE_DIR/docker-compose.yaml
-READER_ENV=$STATE_DIR/reader.env
+state_paths() {
+  INFO_FILE=$STATE_DIR/deployment.conf
+  COMPOSE_FILE=$STATE_DIR/reader/docker-compose.yaml
+  READER_ENV=$STATE_DIR/reader/reader.env
+  WEBVIEW_DIR=$STATE_DIR/webview
+  TOKEN_FILE=$WEBVIEW_DIR/verification.env
+  PROFILE_FILE=$WEBVIEW_DIR/webview-seccomp.json
+  VERSION_FILE=$WEBVIEW_DIR/version
+}
+state_paths
 COMPOSE_PROJECT=reader-next
 
 MIHOMO_REPO=MetaCubeX/mihomo
@@ -51,20 +58,18 @@ APT_CONF_DIR=/etc/apt/apt.conf.d
 # 已停止维护、软件源移到 archive.debian.org 的 Debian 版本
 EOL_CODENAMES="buster bullseye"
 
-# Caddy 只在本机监听，供 Reality 回落；Reader 只在本机监听，供 Caddy 反代（和模板里写的一致）
+# Fixed loopback ports for Reality fallback and Reader.
 CADDY_TLS_PORT=8443
 READER_PORT=8080
 # Shadowsocks 2022 默认用这个范围里的随机端口：避开 10000 以下常见服务的端口，
 # 也避开 Linux 出站连接用的临时端口（默认从 32768 开始），免得重启时端口被占
 SS_PORT_MIN=10000
 SS_PORT_MAX=32767
-# 加密方式和模板里写的一致
 SS_CIPHER=2022-blake3-aes-128-gcm
 
 # 配置文件模板放在仓库的各个目录里；只下载了 install.sh 时，运行时从 GitHub 下载
 REPO_RAW=https://raw.githubusercontent.com/1432433gg/mihomo-next/main
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)
-TEMPLATES="mihomo/vless-reality.yaml mihomo/shadowsocks-2022.yaml caddy/caddy.json reader/reader.env docker/docker-compose.yaml docker/docker-compose.webview.yaml docker/webview-seccomp.json systemd/mihomo.service systemd/caddy.service chrony/google.conf apt/archive.list"
 TEMPLATE_DIR=""
 
 # ─── 输出 ───
@@ -94,42 +99,31 @@ judge() {
 }
 
 # ─── 配置模板 ───
-local_templates() {
-  local f
-  [[ -n $SCRIPT_DIR ]] || return 1
-  for f in $TEMPLATES; do
-    [[ -f $SCRIPT_DIR/$f ]] || return 1
-  done
-}
-
-# 在仓库目录里运行就用本地模板，否则下载到临时目录
-prepare_templates() {
-  local f tmp
-  [[ -n $TEMPLATE_DIR ]] && return 0
-  if local_templates; then
-    TEMPLATE_DIR=$SCRIPT_DIR
+# A single private cache is shared by the action and its subshells.
+template_file() {
+  local name=$1 dest=$TEMPLATE_DIR/$1
+  if [[ -f $SCRIPT_DIR/$name ]]; then
+    TEMPLATE_FILE=$SCRIPT_DIR/$name
     return 0
   fi
-  tmp=$(mktemp -d)
-  for f in $TEMPLATES; do
-    mkdir -p "$tmp/${f%/*}"
-    if ! wget -q --timeout=15 --tries=2 -O "$tmp/$f" "$REPO_RAW/$f"; then
-      rm -rf "$tmp"
-      print_error "下载配置模板失败：$REPO_RAW/$f"
+  [[ -n $TEMPLATE_DIR ]] || return 1
+  if [[ ! -s $dest ]]; then
+    mkdir -p "${dest%/*}" || return 1
+    if ! wget -q --timeout=15 --tries=2 -O "$dest.part" "$REPO_RAW/$name" ||
+       [[ ! -s $dest.part ]] || ! mv "$dest.part" "$dest"; then
+      print_error "下载配置模板失败：$REPO_RAW/$name"
       return 1
     fi
-  done
-  TEMPLATE_DIR=$tmp
-  TEMPLATE_TMP=$tmp
-  trap 'rm -rf "$TEMPLATE_TMP"' EXIT
+  fi
+  TEMPLATE_FILE=$dest
 }
 
 # 用模板生成文件，把 {{名字}} 换成对应的值
 # 用法：render_template 模板 目标文件 名字=值 ...
 render_template() {
   local name=$1 dest=$2 content pair key
-  prepare_templates || return 1
-  content=$(<"$TEMPLATE_DIR/$name") || return 1
+  template_file "$name" || return 1
+  content=$(<"$TEMPLATE_FILE") || return 1
   shift 2
   for pair in "$@"; do
     key="{{${pair%%=*}}}"
@@ -139,7 +133,7 @@ render_template() {
     print_error "模板 $name 里还有没填的内容"
     return 1
   fi
-  mkdir -p "$(dirname "$dest")"
+  mkdir -p "$(dirname "$dest")" || return 1
   printf '%s\n' "$content" >"$dest"
 }
 
@@ -231,7 +225,7 @@ use_archive_sources() {
   if [[ -f $APT_SOURCES_LIST && ! -f $APT_SOURCES_LIST.mihomo-next.bak ]]; then
     cp "$APT_SOURCES_LIST" "$APT_SOURCES_LIST.mihomo-next.bak"
   fi
-  render_template apt/archive.list "$APT_SOURCES_LIST" CODENAME="$OS_CODENAME" SECURITY="$security" || return 1
+  render_template system/apt-archive.list "$APT_SOURCES_LIST" CODENAME="$OS_CODENAME" SECURITY="$security" || return 1
   # 其他源文件里还指向旧地址的，先停用（改名加 .disabled）
   for f in "$APT_SOURCES_DIR"/*.list "$APT_SOURCES_DIR"/*.sources; do
     [[ -f $f ]] || continue
@@ -270,36 +264,11 @@ disable_firewall() {
   print_ok "已关闭防火墙（nftables / ufw）"
 }
 
-# 端口被占用：显示占用信息；Caddy / Mihomo 先正常停止，其他进程 5 秒后 kill -9
-port_exist_check() {
-  local port=$1 svc
-  if ! lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
-    print_ok "端口 $port 未被占用"
-    return 0
-  fi
-  print_error "检测到端口 $port 被占用，以下为占用信息"
-  lsof -nP -iTCP:"$port" -sTCP:LISTEN
-  for svc in caddy mihomo; do
-    if lsof -nP -iTCP:"$port" -sTCP:LISTEN | awk 'NR > 1 {print $1}' | grep -qx "$svc"; then
-      systemctl stop "$svc" >/dev/null 2>&1
-      print_ok "已停止占用端口 $port 的 $svc 服务"
-      sleep 1
-    fi
-  done
-  if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
-    print_warn "5 秒后将尝试自动结束占用进程"
-    sleep 5
-    lsof -nP -t -iTCP:"$port" -sTCP:LISTEN | xargs -r kill -9
-    print_ok "已结束占用进程"
-    sleep 1
-  fi
-}
-
 # ─── 输入 ───
 read_domain() {
   local input
   while true; do
-    read -rp "请输入域名：" input
+    read -rp "请输入域名：" input || return 1
     input=$(echo "$input" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
     if [[ -z $input ]]; then
       print_error "域名不能为空"
@@ -315,9 +284,9 @@ read_domain() {
 read_port() {
   local default=${1:-443} input
   while true; do
-    read -rp "端口 [$default]：" input
+    read -rp "端口 [$default]：" input || return 1
     input=${input:-$default}
-    if [[ ! $input =~ ^[0-9]+$ ]]; then
+    if [[ ! $input =~ ^[0-9]{1,5}$ ]]; then
       print_error "请输入 1-65535 之间的数字"
       continue
     fi
@@ -384,13 +353,13 @@ domain_check() {
 # 注释掉原有的时间服务器，只用谷歌的；重复运行只保留一份
 configure_chrony_file() {
   local conf=$1
-  prepare_templates || return 1
+  template_file system/chrony-google.conf || return 1
   sed -i '/^# BEGIN mihomo-next$/,/^# END mihomo-next$/d' "$conf"
   sed -i -E 's/^((pool|server|sourcedir)[[:space:]].*)$/# \1/' "$conf"
   if [[ -s $conf && -n $(tail -c1 "$conf") ]]; then
     echo >>"$conf"
   fi
-  printf '%s\n' "# BEGIN mihomo-next" "$(<"$TEMPLATE_DIR/chrony/google.conf")" "# END mihomo-next" >>"$conf"
+  printf '%s\n' "# BEGIN mihomo-next" "$(<"$TEMPLATE_FILE")" "# END mihomo-next" >>"$conf"
 }
 
 configure_chrony() {
@@ -434,105 +403,82 @@ time_sync_state() {
   fi
 }
 
-# ─── 安装信息 ───
-save_info() {
-  local info_tmp
-  mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR" || return 1
-  info_tmp=$(mktemp "$STATE_DIR/.info.XXXXXX") || return 1
-  cat >"$info_tmp" <<EOF
-MODE="$MODE"
-DOMAIN="$DOMAIN"
-PORT="$PORT"
-UUID="$UUID"
-PRIVATE_KEY="$PRIVATE_KEY"
-PUBLIC_KEY="$PUBLIC_KEY"
-SS_PASSWORD="$SS_PASSWORD"
-READER_VERSION="$READER_VERSION"
-EOF
-  if [[ $? -ne 0 ]] || ! mv -f "$info_tmp" "$INFO_FILE"; then
-    rm -f "$info_tmp"
-    return 1
-  fi
-}
 
+# Read only known keys as data. Never execute a saved configuration.
+STATE_KEYS=(PROXY DOMAIN VLESS_PORT UUID PRIVATE_KEY PUBLIC_KEY SS_PORT SS_PASSWORD READER_PUBLIC_PORT READER_VERSION)
 load_info() {
-  if [[ ! -f $INFO_FILE ]]; then
-    echo "未找到安装信息，请先安装（菜单 1 或 2）"
-    return 1
+  local key value
+  for key in "${STATE_KEYS[@]}"; do printf -v "$key" '%s' ''; done
+  if [[ -e $STATE_DIR/info.conf ]]; then
+    DEPLOYMENT=旧版本安装，请重装系统
+    return 0
   fi
-  # shellcheck disable=SC1090
-  . "$INFO_FILE"
-  MODE=${MODE:-reality}
-  READER_VERSION=${READER_VERSION:-latest}
+  DEPLOYMENT=未安装
+  [[ -e $INFO_FILE ]] || return 0
+  [[ -f $INFO_FILE && ! -L $INFO_FILE ]] || return 1
+  while IFS='=' read -r key value; do
+    [[ $key =~ ^[A-Z_]+$ && " ${STATE_KEYS[*]} " == *" $key "* ]] || return 1
+    printf -v "$key" '%s' "$value"
+  done <"$INFO_FILE"
+  case $PROXY in
+    vless)
+      [[ -n $UUID && -n $PRIVATE_KEY && -n $PUBLIC_KEY && $VLESS_PORT == "$READER_PUBLIC_PORT" && -n $VLESS_PORT ]] || return 1
+      DEPLOYMENT='VLESS Reality' ;;
+    ss)
+      [[ -n $SS_PASSWORD && -n $SS_PORT ]] || return 1
+      DEPLOYMENT='Shadowsocks 2022'
+      if has_reader; then DEPLOYMENT+=' + Reader'; fi ;;
+    '') has_reader || return 1; DEPLOYMENT=Reader ;;
+    *) return 1 ;;
+  esac
+  if has_reader; then
+    [[ $DOMAIN =~ ^([a-z0-9-]+\.)+[a-z]{2,}$ ]] && valid_image_tag "$READER_VERSION" || return 1
+  fi
 }
 
-mode_name() {
-  if [[ $MODE == ss ]]; then
-    echo "Shadowsocks 2022"
-  else
-    echo "VLESS + Reality"
-  fi
+has_reader() { [[ -n $READER_PUBLIC_PORT ]]; }
+
+save_info() {
+  local key tmp
+  tmp=$(mktemp "$STATE_DIR/.deployment.XXXXXX") || return 1
+  for key in "${STATE_KEYS[@]}"; do
+    printf '%s=%s\n' "$key" "${!key}" >>"$tmp" || { rm -f "$tmp"; return 1; }
+  done
+  chmod 600 "$tmp" && mv -fT "$tmp" "$INFO_FILE"
 }
 
-# 已经装的是哪一种：reality / ss；没装过时返回失败。旧版安装信息没有 MODE，都是 Reality
-installed_mode() {
-  local mode
-  [[ -f $INFO_FILE ]] || return 1
-  mode=$(sed -n 's/^MODE="\([^"]*\)"$/\1/p' "$INFO_FILE")
-  echo "${mode:-reality}"
-}
-
-# 两种安装方式只能选一种：已经装了另一种就不继续
-check_install_mode() {
-  local want=$1 current
-  current=$(installed_mode) || return 0
-  [[ $current == "$want" ]] && return 0
-  if [[ $current == ss ]]; then
-    echo "这台服务器已经装了 Mihomo + Shadowsocks 2022，两种安装方式只能选一种"
-  else
-    echo "这台服务器已经装了 Mihomo + Reality + Caddy + Reader，两种安装方式只能选一种"
-  fi
-  echo "要换成另一种，请重装系统后再安装"
-  return 1
-}
-
-# 只装了 Shadowsocks 时没有域名、Caddy 和 Reader
-require_reality() {
-  if [[ $MODE == ss ]]; then
-    echo "当前装的是 Mihomo + Shadowsocks 2022，没有这一项"
-    return 1
-  fi
+deployment_line() {
+  echo -e "   Deployment：${Green}${DEPLOYMENT}${Font}"
 }
 
 show_info() {
-  local ip
-  load_info || return 1
-  echo
-  echo -e "${Green}—————— 连接信息 ——————${Font}"
-  if [[ $MODE == ss ]]; then
+  local ip suffix=""
+  if [[ $PROXY == ss ]]; then
     ip=$(get_public_ip 4 || get_public_ip 6)
     echo -e "地址（IP）：${Blue}${ip:-获取失败，请填服务器的 IP}${Font}"
-    echo -e "端口：${Blue}${PORT}${Font}"
+    echo -e "端口：${Blue}${SS_PORT}${Font}"
     echo -e "加密：${Blue}${SS_CIPHER}${Font}"
     echo -e "密码：${Blue}${SS_PASSWORD}${Font}"
     echo -e "UDP：${Blue}开启${Font}"
-  else
+  elif [[ $PROXY == vless ]]; then
     echo -e "地址（域名）：${Blue}${DOMAIN}${Font}"
-    echo -e "端口：${Blue}${PORT}${Font}"
+    echo -e "端口：${Blue}${VLESS_PORT}${Font}"
     echo -e "UUID：${Blue}${UUID}${Font}"
     echo -e "流控：${Blue}xtls-rprx-vision${Font}"
     echo -e "SNI：${Blue}${DOMAIN}${Font}"
     echo -e "公钥（public-key）：${Blue}${PUBLIC_KEY}${Font}"
     echo -e "short-id：${Blue}（空）${Font}"
   fi
-  echo
+  if has_reader; then
+    [[ $READER_PUBLIC_PORT == 443 ]] || suffix=":$READER_PUBLIC_PORT"
+    echo -e "Reader：${Blue}https://${DOMAIN}${suffix}${Font}"
+  fi
 }
 
 new_uuid() {
   cat /proc/sys/kernel/random/uuid
 }
 
-# 2022-blake3-aes-128-gcm 的密码是 16 字节随机数的 base64
 new_ss_password() {
   head -c 16 /dev/urandom | base64
 }
@@ -555,7 +501,7 @@ random_ss_port() {
   local port
   while true; do
     port=$(shuf -i "$SS_PORT_MIN-$SS_PORT_MAX" -n 1)
-    if ! port_in_use "$port"; then
+    if [[ $port != "$READER_PUBLIC_PORT" ]] && ! port_in_use "$port"; then
       echo "$port"
       return 0
     fi
@@ -568,76 +514,6 @@ generate_keys() {
   PRIVATE_KEY=$(awk -F': *' '/^PrivateKey/ {print $2}' <<<"$out")
   PUBLIC_KEY=$(awk -F': *' '/^PublicKey/ {print $2}' <<<"$out")
   [[ -n $PRIVATE_KEY && -n $PUBLIC_KEY ]]
-}
-
-# 由 Reality 私钥算出公钥（X25519），格式和 mihomo generate reality-keypair 一样；算不出时输出为空
-reality_public_key() {
-  local b64 pub
-  b64=$(printf '%s' "$1" | tr '_-' '/+')
-  case $((${#b64} % 4)) in
-    2) b64+="==" ;;
-    3) b64+="=" ;;
-  esac
-  pub=$({
-    printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x6e\x04\x22\x04\x20'
-    printf '%s' "$b64" | base64 -d 2>/dev/null
-  } | openssl pkey -inform DER -pubout -outform DER 2>/dev/null | tail -c 32 | base64 | tr '+/' '-_' | tr -d '=\n')
-  [[ ${#pub} -eq 43 ]] && echo "$pub"
-}
-
-# Mihomo 配置文件 listeners 里某一项的值（第一处），去掉引号
-config_value() {
-  sed -n '/^listeners:/,$p' "$MIHOMO_CONF" |
-    sed -nE "s/^[[:space:]]*(-[[:space:]]+)?$1:[[:space:]]*\"?([^\"#[:space:]]+)\"?.*$/\2/p" | head -n1
-}
-
-# 手动改过 /etc/mihomo/config.yaml 时，把端口、UUID、Reality 密钥、Shadowsocks 密码
-# 同步回安装信息，「查看连接信息」就是新的。有变化时 SYNCED=1，端口变了时 PORT_SYNCED=1
-sync_info_from_config() {
-  local quiet=${1:-} port uuid priv pub pass list
-  local -a changed=()
-  SYNCED=0
-  PORT_SYNCED=0
-  [[ -f $MIHOMO_CONF ]] || return 0
-  load_info >/dev/null 2>&1 || return 0
-  port=$(config_value port)
-  if [[ $port =~ ^[0-9]+$ && $port != "$PORT" ]]; then
-    changed+=("端口 $PORT → $port")
-    PORT=$port
-    PORT_SYNCED=1
-  fi
-  if [[ $MODE == ss ]]; then
-    pass=$(config_value password)
-    if [[ -n $pass && $pass != "$SS_PASSWORD" ]]; then
-      changed+=("密码")
-      SS_PASSWORD=$pass
-    fi
-  else
-    uuid=$(config_value uuid)
-    if [[ -n $uuid && $uuid != "$UUID" ]]; then
-      changed+=("UUID")
-      UUID=$uuid
-    fi
-    priv=$(config_value private-key)
-    if [[ -n $priv && $priv != "$PRIVATE_KEY" ]]; then
-      pub=$(reality_public_key "$priv")
-      if [[ -n $pub ]]; then
-        changed+=("Reality 密钥")
-        PRIVATE_KEY=$priv
-        PUBLIC_KEY=$pub
-      else
-        print_warn "配置文件里的 private-key 算不出公钥（格式不对，或者系统没有 openssl），密钥没有同步"
-      fi
-    fi
-  fi
-  if [[ ${#changed[@]} -eq 0 ]]; then
-    [[ $quiet == quiet ]] || print_ok "配置文件和连接信息一致，不用同步"
-    return 0
-  fi
-  save_info
-  list=$(printf '%s、' "${changed[@]}")
-  print_ok "已从配置文件同步到连接信息：${list%、}"
-  SYNCED=1
 }
 
 # ─── GitHub 版本 ───
@@ -707,16 +583,18 @@ install_mihomo() {
 }
 
 write_mihomo_service() {
-  render_template systemd/mihomo.service "$MIHOMO_SERVICE" || return 1
+  render_template mihomo/mihomo.service "$MIHOMO_SERVICE" || return 1
   systemctl daemon-reload
 }
 
 write_mihomo_config() {
-  if [[ $MODE == ss ]]; then
-    render_template mihomo/shadowsocks-2022.yaml "$MIHOMO_CONF" PORT="$PORT" SS_PASSWORD="$SS_PASSWORD" || return 1
+  if [[ $PROXY == ss ]]; then
+    render_template mihomo/shadowsocks-2022.yaml "$MIHOMO_CONF" \
+      PORT="$SS_PORT" SS_PASSWORD="$SS_PASSWORD" SS_CIPHER="$SS_CIPHER" || return 1
   else
     render_template mihomo/vless-reality.yaml "$MIHOMO_CONF" \
-      DOMAIN="$DOMAIN" PORT="$PORT" UUID="$UUID" PRIVATE_KEY="$PRIVATE_KEY" || return 1
+      DOMAIN="$DOMAIN" PORT="$VLESS_PORT" UUID="$UUID" PRIVATE_KEY="$PRIVATE_KEY" \
+      CADDY_TLS_PORT="$CADDY_TLS_PORT" || return 1
   fi
   chmod 600 "$MIHOMO_CONF"
 }
@@ -728,98 +606,6 @@ check_mihomo_config() {
     print_error "Mihomo 配置检查未通过"
     return 1
   fi
-}
-
-# 配置文件是不是按脚本模板原样生成的（没加分流之类的改动）
-config_is_default() {
-  local saved=$MIHOMO_CONF tmp rc=1
-  tmp=$(mktemp) || return 1
-  MIHOMO_CONF=$tmp
-  write_mihomo_config >/dev/null 2>&1 && cmp -s "$tmp" "$saved" && rc=0
-  MIHOMO_CONF=$saved
-  rm -f "$tmp"
-  return $rc
-}
-
-# 只替换 listeners 里第一处 key 的值，引号和行尾注释保留，其他内容不动
-replace_config_value() {
-  local key=$1 value=$2 tmp
-  tmp=$(mktemp) || return 1
-  if ! awk -v key="$key" -v val="$value" '
-    /^listeners:/ { inl = 1 }
-    inl && !done && match($0, "^[ \t]*(-[ \t]+)?" key ":[ \t]*") {
-      prefix = substr($0, 1, RLENGTH)
-      rest = substr($0, RLENGTH + 1)
-      q = ""
-      if (substr(rest, 1, 1) == "\"") {
-        q = "\""
-        n = index(substr(rest, 2), "\"")
-        tail = (n > 0) ? substr(rest, n + 2) : ""
-      } else if (match(rest, /^[^ \t#]+/)) {
-        tail = substr(rest, RLENGTH + 1)
-      } else {
-        tail = rest
-      }
-      print prefix q val q tail
-      done = 1
-      next
-    }
-    { print }
-    END { exit done ? 0 : 1 }
-  ' "$MIHOMO_CONF" >"$tmp"; then
-    rm -f "$tmp"
-    return 1
-  fi
-  cat "$tmp" >"$MIHOMO_CONF"
-  rm -f "$tmp"
-}
-
-# 改配置（菜单 4、5）前先看配置文件的情况，结果放在 CONFIG_STATE：
-#   missing：文件不在（删掉就是想恢复默认），按模板生成
-#   default：跟模板生成的一样，按模板重新生成
-#   custom： 改过（比如加了分流），只替换要改的那一项
-# 文件在的话先检查，再把手动改过的值同步到连接信息
-inspect_config() {
-  if [[ ! -f $MIHOMO_CONF ]]; then
-    CONFIG_STATE=missing
-    print_warn "没有找到 $MIHOMO_CONF，会按默认模板重新生成"
-    return 0
-  fi
-  if ! check_mihomo_config; then
-    print_warn "$MIHOMO_CONF 有错误：请先改好，或者删掉它恢复默认配置"
-    return 1
-  fi
-  sync_info_from_config quiet
-  if config_is_default; then
-    CONFIG_STATE=default
-  else
-    CONFIG_STATE=custom
-    print_info "配置文件改过（比如加了分流），只改这一项，其他内容保留"
-  fi
-}
-
-# 把新值写进配置文件：改过的只替换这一项（检查不通过就恢复原样），否则按模板生成
-apply_config_change() {
-  local key=$1 value=$2 orig
-  if [[ $CONFIG_STATE != custom ]]; then
-    write_mihomo_config
-    return
-  fi
-  orig=$(mktemp) || return 1
-  cat "$MIHOMO_CONF" >"$orig"
-  if ! replace_config_value "$key" "$value"; then
-    cat "$orig" >"$MIHOMO_CONF"
-    rm -f "$orig"
-    print_error "$MIHOMO_CONF 的 listeners 里没找到 $key，没有修改"
-    return 1
-  fi
-  if ! check_mihomo_config >/dev/null 2>&1; then
-    cat "$orig" >"$MIHOMO_CONF"
-    rm -f "$orig"
-    print_error "改完 $key 后配置检查没通过，$MIHOMO_CONF 已恢复原样"
-    return 1
-  fi
-  rm -f "$orig"
 }
 
 restart_mihomo() {
@@ -926,16 +712,16 @@ install_caddy() {
 }
 
 write_caddy_service() {
-  render_template systemd/caddy.service "$CADDY_SERVICE" || return 1
+  render_template caddy/caddy.service "$CADDY_SERVICE" || return 1
   systemctl daemon-reload
 }
 
-# 80 端口跳转到 https://域名，Reality 端口不是 443 时带上端口。
-# Caddy 自带的跳转在模板里关掉了：它会跳到本机的 8443，外面打不开
 write_caddy_config() {
-  local suffix=""
-  [[ $PORT == 443 ]] || suffix=":$PORT"
-  render_template caddy/caddy.json "$CADDY_CONF" DOMAIN="$DOMAIN" PORT_SUFFIX="$suffix"
+  local suffix="" listen="tcp4/:$READER_PUBLIC_PORT"
+  [[ $PROXY != vless ]] || listen="127.0.0.1:$CADDY_TLS_PORT"
+  [[ $READER_PUBLIC_PORT == 443 ]] || suffix=":$READER_PUBLIC_PORT"
+  render_template caddy/caddy.json "$CADDY_CONF" DOMAIN="$DOMAIN" \
+    LISTEN="$listen" PORT_SUFFIX="$suffix" READER_PORT="$READER_PORT"
 }
 
 check_caddy_config() {
@@ -1102,29 +888,6 @@ reader_service_ready() {
   return 1
 }
 
-# Update only the image line in an installer-managed service.
-stage_compose_image() {
-  local service=$1 old=$2 new=$3 destination=$4
-  awk -v service="$service" -v old="$old" -v new="$new" '
-    /^[^[:space:]#]/ { services = ($0 ~ /^services:[[:space:]]*(#.*)?$/); selected = 0 }
-    services && /^  [^[:space:]#]/ {
-      selected = ($0 ~ "^  " service ":[[:space:]]*(#.*)?$")
-    }
-    selected && /^    image:[[:space:]]/ {
-      image = $2
-      gsub(/["\047]/, "", image)
-      if (old != "" && image != old) exit 1
-      match($0, /^    image:[[:space:]]*/)
-      pos = RLENGTH
-      print substr($0, 1, pos) new substr($0, pos + length($2) + 1)
-      changed++
-      next
-    }
-    { print }
-    END { if (changed != 1) exit 1 }
-  ' "$COMPOSE_FILE" >"$destination"
-}
-
 restore_compose_service() {
   local service=$1 ref=$2 image_id=$3 running=$4 container
   docker image tag "$image_id" "$ref" || return 1
@@ -1141,17 +904,12 @@ restore_compose_service() {
   fi
 }
 
-webview_supports_workspace() {
-  [[ $1 =~ ^([0-9]{1,8})\.([0-9]{1,8})\.[0-9]+$ ]] &&
-    (( 10#${BASH_REMATCH[1]} > 1 || (10#${BASH_REMATCH[1]} == 1 && 10#${BASH_REMATCH[2]} >= 1) ))
-}
-
 ensure_webview_workspace_token() (
-  local file=$STATE_DIR/webview-verification.env token temporary
+  local file=$TOKEN_FILE token temporary
   if [[ -e $file || -L $file ]]; then
     [[ -f $file && ! -L $file ]] || return 1
     LC_ALL=C grep -Eq '^WEBVIEW_INTERACTIVE_TOKEN=[0-9a-f]{64}$' "$file" &&
-      [[ $(wc -l <"$file") == 1 ]] && chmod 600 "$file" || return 1
+      [[ $(wc -c <"$file") == 91 ]] && chmod 600 "$file" || return 1
     echo existing
     return
   fi
@@ -1164,104 +922,30 @@ ensure_webview_workspace_token() (
   echo created
 )
 
-# Append the shared file last so Reader settings and unrelated env files are kept.
-stage_webview_workspace_env() (
-  local compose_path=$1 temporary
-  temporary=$(mktemp "$STATE_DIR/.webview-workspace.XXXXXX") || return 1
-  trap 'rm -f -- "$temporary"' EXIT
-  awk '
-    function finish_env() {
-      if (in_env && !attached) print env_indent "- webview-verification.env"
-      in_env = 0
-    }
-    function finish_service() {
-      finish_env()
-      if (selected && !has_env) {
-        print "    env_file:"
-        print "      - webview-verification.env"
-      }
-      selected = has_env = attached = 0
-    }
-    /^[^[:space:]#]/ {
-      finish_service()
-      services = ($0 ~ /^services:[[:space:]]*(#.*)?$/)
-    }
-    services && /^  [^[:space:]#]/ {
-      finish_service()
-      selected = ($0 ~ /^  (reader|webview):[[:space:]]*(#.*)?$/)
-      if (selected) count++
-    }
-    selected && /^    [^[:space:]#-]/ { finish_env() }
-    selected && /^    env_file:/ {
-      has_env = 1
-      value = $0
-      sub(/^    env_file:[[:space:]]*/, "", value)
-      if (value == "" || value ~ /^#/) {
-        in_env = 1
-        env_indent = "      "
-      } else if (value ~ /^\[/) {
-        if (!match(value, /\][[:space:]]*(#.*)?$/)) { invalid = 1; exit }
-        if (value !~ /(^|[[:space:],\[\047"])webview-verification\.env([[:space:],\]\047"]|$)/) {
-          before_close = substr(value, 1, RSTART - 1)
-          separator = (before_close ~ /(\[|,)[[:space:]]*$/ ? "" : ", ")
-          print "    env_file: " before_close separator "webview-verification.env" substr(value, RSTART)
-          next
-        }
-      } else {
-        if (value ~ /^[&*!>{|]/) { invalid = 1; exit }
-        print "    env_file:"
-        print "      - " value
-        if (value !~ /^["\047]?webview-verification\.env["\047]?[[:space:]]*(#.*)?$/)
-          print "      - webview-verification.env"
-        next
-      }
-    }
-    in_env && /^    +- [^[:space:]]/ {
-      item = $0
-      match($0, /^ +/)
-      env_indent = substr($0, 1, RLENGTH)
-      sub(/^ *- +/, "", item)
-      if (item ~ /^["\047]?webview-verification\.env["\047]?[[:space:]]*(#.*)?$/) attached = 1
-    }
-    { print }
-    END { if (invalid || count != 2) exit 1; finish_service() }
-  ' "$compose_path" >"$temporary" || return 1
-  if cmp -s "$compose_path" "$temporary"; then
-    echo unchanged
+
+render_compose() {
+  local next=$1 reader=$2 webview=${3:-}
+  valid_image_tag "$reader" || return 1
+  if [[ -n $webview ]]; then
+    valid_image_tag "$webview" || return 1
+    render_template webview/docker-compose.webview.yaml "$next" READER_VERSION="$reader" \
+      WEBVIEW_VERSION="$webview" READER_PORT="$READER_PORT" || return 1
   else
-    chmod --reference="$compose_path" "$temporary" &&
-      mv -fT "$temporary" "$compose_path" || return 1
-    echo changed
+    render_template reader/docker-compose.yaml "$next" READER_VERSION="$reader" \
+      READER_PORT="$READER_PORT" || return 1
   fi
-)
+  if ! docker compose version >/dev/null 2>&1; then
+    sed -i '1i version: "2.3"' "$next" || return 1
+  fi
+  compose_file "$next" config -q || { print_error "Docker Compose 配置校验失败"; return 1; }
+}
 
-# Compose environment entries can override env_file. Compare without printing
-# the rendered configuration or putting the secret in a command argument.
-webview_workspace_env_matches() (
-  set -o pipefail
-  compose_file "$1" config 2>/dev/null | awk '
-    NR == FNR { sub(/^[^=]+=/, ""); token = $0; next }
-    /^[^[:space:]#]/ { services = ($0 ~ /^services:[[:space:]]*$/); service = ""; environment = 0 }
-    services && /^  [^[:space:]#]/ { service = $1; sub(/:$/, "", service); environment = 0 }
-    services && /^    [^[:space:]#-]/ { environment = ($1 == "environment:") }
-    environment && /^      WEBVIEW_INTERACTIVE_TOKEN:[[:space:]]/ {
-      value = $2
-      gsub(/["\047]/, "", value)
-      matches[service] = (value == token)
-    }
-    END { exit !(matches["reader"] && matches["webview"]) }
-  ' "$STATE_DIR/webview-verification.env" -
-)
-
-# Stage next to the live file so Compose resolves the same relative paths.
 deploy_reader() (
   local target=$1 completion=${2:-} reader_ref image_id next previous=""
   local old_ref="" old_id old_running details had_reader=0 out failure=""
   valid_image_tag "$target" || { print_error "Reader 版本无效：$target"; return 1; }
   reader_ref="$READER_IMAGE:$target"
-  mkdir -p "$STATE_DIR" || return 1
-  exec 9>"$STATE_DIR/.reader-deploy.lock" || return 1
-  flock -x 9 || return 1
+  mkdir -p "$STATE_DIR/reader" || return 1
   if docker inspect reader-next >/dev/null 2>&1; then
     if ! reader_owned || [[ ! -f $COMPOSE_FILE ]]; then
       print_error "已有同名 Reader 容器，且无法使用本脚本的配置恢复。请检查后再试。"
@@ -1272,26 +956,18 @@ deploy_reader() (
     read -r old_ref old_id old_running <<<"$details"
   fi
 
-  next=$(mktemp "$STATE_DIR/.reader-compose.XXXXXX") || return 1
+  next=$(mktemp "$STATE_DIR/reader/.compose.XXXXXX") || return 1
   trap 'rm -f "$next" ${previous:+"$previous"}' EXIT
   if [[ ! -f $READER_ENV ]]; then
     render_template reader/reader.env "$READER_ENV" || return 1
   fi
-  if [[ -f $COMPOSE_FILE ]]; then
-    if ! stage_compose_image reader "$old_ref" "$reader_ref" "$next"; then
-      print_error "Reader 容器与当前 Compose 配置不匹配"
-      return 1
-    fi
-  else
-    render_template docker/docker-compose.yaml "$next" READER_VERSION="$target" || return 1
+  local webview=""
+  if [[ -f $VERSION_FILE ]]; then
+    webview=$(<"$VERSION_FILE")
+    [[ -n $webview && -s $PROFILE_FILE && -s $TOKEN_FILE ]] &&
+      ensure_webview_workspace_token >/dev/null || return 1
   fi
-  if ! docker compose version >/dev/null 2>&1 && ! grep -q '^version:' "$next"; then
-    sed -i '1i version: "2.3"' "$next" || return 1
-  fi
-  if ! compose_file "$next" config -q; then
-    print_error "Docker Compose 配置校验失败，请检查 Compose 版本和模板"
-    return 1
-  fi
+  render_compose "$next" "$target" "$webview" || return 1
 
   if [[ -f $COMPOSE_FILE ]]; then
     previous=$(mktemp "$STATE_DIR/.reader-previous.XXXXXX") || return 1
@@ -1318,7 +994,7 @@ deploy_reader() (
     failure="Reader $target 未通过健康检查"
   elif [[ $completion == save-info ]] && ! save_info; then
     failure="安装目录的版本记录保存失败"
-  elif [[ $completion == reinstall ]] && ! finish_reality_reinstall; then
+  elif [[ $completion != save-info ]] && ! apply_ingress "$completion" install; then
     failure="入口重新配置失败，正在恢复原 Reader 部署"
   fi
   if [[ -n $failure ]]; then
@@ -1347,39 +1023,50 @@ deploy_reader() (
   print_ok "Reader $target 运行中"
 )
 
-prepare_reality_ports() {
-  systemctl stop mihomo >/dev/null 2>&1 || :
-  systemctl stop caddy >/dev/null 2>&1 || :
-  port_exist_check 80 || return 1
-  port_exist_check "$PORT" || return 1
-  port_exist_check "$CADDY_TLS_PORT" || return 1
-  if ! reader_owned || [[ $(docker inspect -f '{{.State.Running}}' reader-next 2>/dev/null) != true ]]; then
-    port_exist_check "$READER_PORT" || return 1
+# Snapshot only the units this action owns. A second deployment must not
+# restart or replace the service belonging to the first deployment.
+configure_ingress() {
+  local component=$1 operation=$2 version=$3
+  if [[ $component != reader && $component != caddy ]]; then
+    if [[ $operation != config ]]; then
+      install_mihomo "$version" || return 1
+      if [[ $operation == install || ! -f $MIHOMO_SERVICE ]]; then
+        write_mihomo_service || return 1
+      fi
+    fi
+    if [[ $component == vless && -z $PRIVATE_KEY ]]; then
+      generate_keys || { print_error "生成 Reality 密钥失败"; return 1; }
+    fi
+    if [[ $operation != update || ! -f $MIHOMO_CONF ]]; then
+      write_mihomo_config || return 1
+    fi
+    restart_mihomo || return 1
   fi
+  if [[ $component != ss && $component != mihomo ]]; then
+    if [[ $operation != config ]]; then
+      install_caddy "$version" preserve-package || return 1
+      if [[ $operation == install || ! -f $CADDY_SERVICE ]]; then
+        write_caddy_service || return 1
+      fi
+    fi
+    write_caddy_config && restart_caddy || return 1
+  fi
+  [[ $operation == update ]] || save_info
 }
 
-configure_reality_ingress() {
-  # Mihomo 先占住 Reality 端口，Caddy 再申请证书。
-  install_mihomo || return 1
-  write_mihomo_service || return 1
-  if [[ ${1:-} != preserve-package || -z ${UUID:-} || -z ${PRIVATE_KEY:-} || -z ${PUBLIC_KEY:-} ]]; then
-    UUID=$(new_uuid) || return 1
-    generate_keys || { print_error "生成 Reality 密钥失败"; return 1; }
+apply_ingress() (
+  local component=$1 operation=$2 version=${3:-} snapshot file service i restored=1
+  local -a files=() services=()
+  if [[ $component != reader && $component != caddy ]]; then
+    services+=(mihomo)
+    files+=("$MIHOMO_CONF")
+    [[ $operation == config ]] || files+=("$MIHOMO_BIN" "$MIHOMO_SERVICE")
   fi
-  MODE=reality
-  write_mihomo_config || return 1
-  restart_mihomo || return 1
-
-  install_caddy "" "${1:-}" || return 1
-  write_caddy_service || return 1
-  write_caddy_config || return 1
-  restart_caddy
-}
-
-# deploy_reader keeps its image and Compose backup until this step returns.
-finish_reality_reinstall() (
-  local snapshot file service i restored=1
-  local -a files=("$MIHOMO_BIN" "$MIHOMO_CONF" "$MIHOMO_SERVICE" "$CADDY_BIN" "$CADDY_CONF" "$CADDY_SERVICE")
+  if [[ $component != ss && $component != mihomo ]]; then
+    services+=(caddy)
+    files+=("$CADDY_CONF")
+    [[ $operation == config ]] || files+=("$CADDY_BIN" "$CADDY_SERVICE")
+  fi
   local -A active enabled
   snapshot=$(mktemp -d "$STATE_DIR/.ingress-previous.XXXXXX") || return 1
   trap '[[ -z $snapshot ]] || rm -rf "$snapshot"' EXIT
@@ -1389,17 +1076,17 @@ finish_reality_reinstall() (
       cp -a "$file" "$snapshot/$i" || return 1
     fi
   done
-  for service in mihomo caddy; do
+  for service in "${services[@]}"; do
     if systemctl is-active --quiet "$service"; then active[$service]=1; fi
     enabled[$service]=$(systemctl is-enabled "$service" 2>/dev/null) || :
   done
 
-  if prepare_reality_ports && configure_reality_ingress preserve-package && save_info; then
+  if configure_ingress "$component" "$operation" "$version"; then
     return 0
   fi
 
   # Stop partially configured services before restoring their units, binaries and config.
-  for service in caddy mihomo; do
+  for service in "${services[@]}"; do
     systemctl stop "$service" >/dev/null 2>&1 || :
   done
   for i in "${!files[@]}"; do
@@ -1411,7 +1098,7 @@ finish_reality_reinstall() (
     fi
   done
   systemctl daemon-reload || restored=0
-  for service in mihomo caddy; do
+  for service in "${services[@]}"; do
     case "${enabled[$service]}" in
       enabled) systemctl enable "$service" >/dev/null 2>&1 || restored=0 ;;
       enabled-runtime)
@@ -1426,7 +1113,7 @@ finish_reality_reinstall() (
     fi
   done
   if [[ $restored == 1 ]]; then
-    print_ok "已恢复原 Mihomo 和 Caddy 配置与运行状态"
+    print_ok "已恢复原服务配置与运行状态"
   else
     print_error "入口自动恢复失败，原文件备份保存在 $snapshot"
     snapshot=""
@@ -1434,104 +1121,97 @@ finish_reality_reinstall() (
   return 1
 )
 
-# ─── 1. 安装 ───
-install_all() {
-  local reinstall=0 requested_reader_version=${READER_INSTALL_VERSION:-}
-  check_install_mode reality || return 1
-  prepare_templates || exit 1
-  read_domain
-  read_port
 
-  install_deps
-  domain_check
-
-  # 重新安装时沿用原来的 UUID 和密钥，客户端不用改
-  if [[ -f $INFO_FILE ]]; then
-    local new_domain=$DOMAIN new_port=$PORT
-    load_info || exit 1
-    DOMAIN=$new_domain
-    PORT=$new_port
-    reinstall=1
+# Test the saved ports as well, even if the other service is stopped.
+require_free_port() {
+  local port=$1 owner=${2:-} pid listeners
+  if [[ $port != "$SS_PORT" && $port != "$READER_PUBLIC_PORT" ]] && ! port_in_use "$port"; then
+    return 0
   fi
-
-  READER_VERSION=${requested_reader_version:-${READER_VERSION:-latest}}
-  READER_VERSION=${READER_VERSION#v}
-
-  if [[ $reinstall -eq 1 ]]; then
-    # 先完成时间同步，失败时不切换 Reader，也不停止原入口。
-    configure_chrony || exit 1
-    install_docker || exit 1
-    deploy_reader "$READER_VERSION" reinstall || exit 1
-  else
-    prepare_reality_ports || exit 1
-    disable_firewall
-    configure_chrony || exit 1
-    install_docker || exit 1
-    # 关闭防火墙后重启 Docker，让它重新生成自己的 nftables 规则。
-    systemctl restart docker >/dev/null 2>&1
-    deploy_reader "$READER_VERSION" || exit 1
-    configure_reality_ingress || exit 1
-    save_info || exit 1
+  if [[ -n $owner ]] && ! port_in_use "$port"; then return 0; fi
+  if [[ $owner == reader ]]; then
+    if reader_owned && [[ $(docker inspect -f '{{.State.Running}}' reader-next) == true ]] &&
+       [[ $(docker port reader-next "$READER_PORT/tcp") == "127.0.0.1:$READER_PORT" ]]; then
+      return 0
+    fi
+  elif [[ -n $owner ]]; then
+    pid=$(systemctl show -p MainPID --value "$owner") || return 1
+    listeners=$( { lsof -nP -t -iTCP:"$port" -sTCP:LISTEN; lsof -nP -t -iUDP:"$port"; } 2>/dev/null | sort -u)
+    if [[ $pid =~ ^[1-9][0-9]*$ && $listeners == "$pid" ]]; then return 0; fi
   fi
-
-  wait_for_cert || :
-  print_ok "安装完成"
-  show_info
-  if [[ $PORT -eq 443 ]]; then
-    echo -e "Reader：${Blue}https://${DOMAIN}${Font}"
-  else
-    echo -e "Reader：${Blue}https://${DOMAIN}:${PORT}${Font}"
-  fi
-  echo "第一次打开点「注册」创建账号，第一个注册的账号就是管理员"
-  echo
+  print_error "端口 $port 已被占用，请换一个"
+  return 1
 }
 
-# ─── 2. 安装 Mihomo + Shadowsocks 2022 ───
-install_ss() {
-  check_install_mode ss || return 1
-  prepare_templates || exit 1
-  # 重新安装时默认沿用原来的端口，密码也沿用，客户端不用改；第一次安装默认随机端口
-  if [[ -f $INFO_FILE ]]; then
-    load_info
+install_deployment() {
+  local requested=$1 reinstall=0 initial=0
+  [[ -f $INFO_FILE ]] || initial=1
+  if [[ $requested == vless && $initial == 0 && $PROXY != vless ]] ||
+     [[ $requested != vless && $PROXY == vless ]]; then
+    print_error "VLESS Reality 不能与 Shadowsocks 2022 或独立 Reader 同时安装"
+    return 1
   fi
-  if [[ $MODE == ss && -n $PORT ]]; then
-    read_port "$PORT"
+  if [[ $requested == ss ]]; then
+    if [[ $PROXY == ss ]]; then
+      reinstall=1
+      require_free_port "$SS_PORT" mihomo || return 1
+    else
+      read_port "$(random_ss_port)" && require_free_port "$PORT" || return 1
+      SS_PORT=$PORT
+      SS_PASSWORD=$(new_ss_password) || return 1
+      PROXY=ss
+    fi
   else
-    read_port "$(random_ss_port)"
+    if has_reader; then
+      reinstall=1
+      require_free_port 80 caddy && require_free_port "$READER_PORT" reader || return 1
+      if [[ $requested == vless ]]; then
+        require_free_port "$VLESS_PORT" mihomo && require_free_port "$CADDY_TLS_PORT" caddy || return 1
+      else
+        require_free_port "$READER_PUBLIC_PORT" caddy || return 1
+      fi
+    else
+      read_domain && read_port || return 1
+      require_free_port "$PORT" && require_free_port 80 && require_free_port "$READER_PORT" || return 1
+      READER_PUBLIC_PORT=$PORT
+      READER_VERSION=${READER_INSTALL_VERSION:-latest}
+      READER_VERSION=${READER_VERSION#v}
+      if [[ $requested == vless ]]; then
+        require_free_port "$CADDY_TLS_PORT" || return 1
+        PROXY=vless
+        VLESS_PORT=$PORT
+        UUID=$(new_uuid) || return 1
+      fi
+    fi
   fi
 
-  install_deps
-
-  [[ -n ${SS_PASSWORD:-} ]] || SS_PASSWORD=$(new_ss_password)
-  MODE=ss
-
-  systemctl stop mihomo >/dev/null 2>&1
-  port_exist_check "$PORT"
-
-  disable_firewall
-  # Shadowsocks 2022 会校验时间，服务器时间要准
-  configure_chrony || exit 1
-
-  install_mihomo || exit 1
-  write_mihomo_service || exit 1
-  write_mihomo_config || exit 1
-  restart_mihomo || exit 1
-  save_info || exit 1
-
+  mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR" || return 1
+  if (( initial || reinstall )); then install_deps || return 1; fi
+  if [[ $requested != ss ]]; then domain_check || return 1; fi
+  if (( initial )); then disable_firewall; fi
+  if (( initial || reinstall )); then configure_chrony || return 1; fi
+  if [[ $requested == ss ]]; then
+    apply_ingress ss install || return 1
+  else
+    # SS alone needs no Docker. Reuse a ready engine on a combined host.
+    if ! docker info >/dev/null 2>&1 ||
+       { ! docker compose version >/dev/null 2>&1 && ! command -v docker-compose >/dev/null; }; then
+      install_docker || return 1
+    fi
+    deploy_reader "$READER_VERSION" "$requested" || return 1
+    wait_for_cert || :
+  fi
   print_ok "安装完成"
-  show_info
+  load_info && show_info || return 1
+  if [[ $requested != ss ]]; then
+    echo "第一次打开点「注册」创建账号，第一个注册的账号就是管理员"
+  fi
 }
 
-# ─── 4-5. 修改配置 ───
-# Reality 改 UUID；Shadowsocks 2022 没有 UUID，改密码
-modify_uuid() {
+modify_credential() {
   local input
-  load_info || return 1
-  prepare_templates || return 1
-  inspect_config || return 1
-  print_info "当前是 $(mode_name)"
-  if [[ $MODE == ss ]]; then
-    read -rp "请输入密码 [回车=随机生成]：" input
+  if [[ $PROXY == ss ]]; then
+    read -rp "请输入密码 [回车=随机生成]：" input || return 1
     input=$(echo "$input" | tr -d '[:space:]')
     if [[ -z $input ]]; then
       SS_PASSWORD=$(new_ss_password)
@@ -1542,7 +1222,7 @@ modify_uuid() {
       return 1
     fi
   else
-    read -rp "请输入 UUID [回车=随机生成]：" input
+    read -rp "请输入 UUID [回车=随机生成]：" input || return 1
     input=$(echo "$input" | tr -d '[:space:]')
     if [[ -z $input ]]; then
       UUID=$(new_uuid)
@@ -1553,44 +1233,31 @@ modify_uuid() {
       return 1
     fi
   fi
-  if [[ $MODE == ss ]]; then
-    apply_config_change password "$SS_PASSWORD" || return 1
-  else
-    apply_config_change uuid "$UUID" || return 1
-  fi
-  save_info
-  restart_mihomo && show_info
+  apply_ingress mihomo config && show_info
 }
 
 modify_port() {
-  local old_port
-  load_info || return 1
-  prepare_templates || return 1
-  inspect_config || return 1
-  old_port=$PORT
-  print_info "当前是 $(mode_name)，端口 $PORT"
-  if [[ $MODE == ss ]]; then
-    read_port "$(random_ss_port)"
+  local component=$1 old_port default=443
+  if [[ $component == ss ]]; then
+    old_port=$SS_PORT
+    default=$(random_ss_port) || return 1
   else
-    read_port
+    old_port=$READER_PUBLIC_PORT
   fi
+  read_port "$default" || return 1
   if [[ $PORT == "$old_port" ]]; then
     print_ok "端口没有变化"
     return 0
   fi
-  port_exist_check "$PORT"
-  apply_config_change port "$PORT" || return 1
-  save_info
-  restart_mihomo || return 1
-  # 80 端口跳转的地址里带着 Reality 端口，跟着改
-  if [[ $MODE != ss ]]; then
-    write_caddy_config || return 1
-    restart_caddy || return 1
-  fi
-  show_info
+  require_free_port "$PORT" || return 1
+  case $component in
+    ss) SS_PORT=$PORT ;;
+    vless) VLESS_PORT=$PORT; READER_PUBLIC_PORT=$PORT ;;
+    reader) READER_PUBLIC_PORT=$PORT ;;
+  esac
+  apply_ingress "$component" config && show_info
 }
 
-# ─── 7. 服务状态 ───
 service_state() {
   if systemctl is-active --quiet "$1"; then
     echo -e "${Green}运行中${Font}"
@@ -1648,15 +1315,11 @@ congestion_state() {
 }
 
 show_status() {
-  local mode webview docker_version docker_type
-  mode=$(installed_mode) || mode=""
-  case "$mode" in
-    reality) echo -e "Deployment：${Green}Reality + Caddy + Reader${Font}" ;;
-    ss) echo -e "Deployment：${Green}Shadowsocks 2022${Font}" ;;
-    *) echo "Deployment：未找到安装记录" ;;
-  esac
-  echo -e "Mihomo：$(service_state mihomo) $(mihomo_current_version)"
-  if [[ $mode == reality ]]; then
+  local webview docker_version docker_type
+  if [[ -n $PROXY ]]; then
+    echo -e "Mihomo：$(service_state mihomo) $(mihomo_current_version)"
+  fi
+  if has_reader; then
     echo -e "Caddy：$(service_state caddy) $(caddy_current_version)"
     docker_version=$(docker_current_version)
     if command -v docker >/dev/null 2>&1; then
@@ -1674,7 +1337,7 @@ show_status() {
   fi
   echo -e "时间同步：$(service_state chrony) $(time_sync_state)"
   echo -e "当前时间：$(now_time)"
-  if [[ $mode == reality ]] && load_info >/dev/null 2>&1; then
+  if has_reader; then
     if cert_exists; then
       echo -e "SSL 证书：${Green}已申请${Font} $DOMAIN"
     else
@@ -1686,66 +1349,20 @@ show_status() {
   echo
 }
 
-# ─── 9-10. 更新 ───
 update_mihomo() {
   local version
-  read -rp "请输入 Mihomo 版本号 [回车=最新版]：" version
-  install_mihomo "$(echo "$version" | tr -d '[:space:]')" || return 1
-  # 配置文件被删掉：按默认模板重新生成（想恢复默认配置时就删掉它再选 9）
-  if [[ ! -f $MIHOMO_CONF ]]; then
-    load_info >/dev/null 2>&1 || return 0
-    print_warn "没有找到 $MIHOMO_CONF，按默认模板重新生成"
-    prepare_templates || return 1
-    write_mihomo_config || return 1
-    restart_mihomo || return 1
-    show_info
-    return 0
-  fi
-  # 配置文件可能被手动改过：先检查能不能用，再同步到连接信息，有改动就重启让它生效
-  if ! check_mihomo_config; then
-    print_warn "$MIHOMO_CONF 有错误，没有同步也没有重启，改好后再选一次 9"
-    return 1
-  fi
-  sync_info_from_config
-  if [[ $CHANGED -eq 1 || $SYNCED -eq 1 ]]; then
-    restart_mihomo || return 1
-  fi
-  # Reality 端口变了：80 端口跳转的地址也跟着改
-  if [[ $PORT_SYNCED -eq 1 && $MODE != ss && -f $CADDY_CONF ]]; then
-    prepare_templates || return 1
-    write_caddy_config || return 1
-    restart_caddy || return 1
-  fi
-  if [[ $SYNCED -eq 1 ]]; then
-    show_info
-  fi
+  read -rp "请输入 Mihomo 版本号 [回车=最新版]：" version || return 1
+  apply_ingress mihomo update "${version//[[:space:]]/}"
 }
 
 update_caddy() {
-  local version installed=0
-  if load_info >/dev/null 2>&1; then
-    require_reality || return 1
-    installed=1
-  fi
-  read -rp "请输入 Caddy 版本号 [回车=最新版]：" version
-  install_caddy "$(echo "$version" | tr -d '[:space:]')" || return 1
-  if [[ $installed -eq 1 && -f $CADDY_CONF ]]; then
-    # 配置模板可能随脚本升级改过，按现在的模板重新生成，版本没变也会重启
-    prepare_templates || return 1
-    [[ -f $CADDY_SERVICE ]] || write_caddy_service || return 1
-    write_caddy_config || return 1
-    restart_caddy
-  elif [[ $CHANGED -eq 1 && -f $CADDY_CONF ]]; then
-    [[ -f $CADDY_SERVICE ]] || write_caddy_service || return 1
-    restart_caddy
-  fi
+  local version
+  read -rp "请输入 Caddy 版本号 [回车=最新版]：" version || return 1
+  apply_ingress caddy update "${version//[[:space:]]/}"
 }
 
 update_reader() {
   local version old_image old_version new_version
-  load_info || return 1
-  require_reality || return 1
-  prepare_templates || return 1
   read -rp "请输入 Reader 版本号 [回车=最新版]：" version || return 1
   version=$(echo "$version" | tr -d '[:space:]')
   if [[ -z $version ]]; then
@@ -1771,189 +1388,26 @@ update_reader() {
   fi
 }
 
-# Compose 1.x can omit the implicit default network that Compose 2.x lists.
-webview_attachment_network() {
-  local file=$1
-  (
-    set -o pipefail
-    compose_file "$file" config | awk '
-      { sub(/\r$/, "") }
-      /^[^[:space:]#]/ { root = $1; service = field = network = "" }
-      /^  [^[:space:]#]/ {
-        field = ""
-        if (root == "services:") { service = $1; sub(/:$/, "", service); seen[service] = 1 }
-        if (root == "networks:") { network = $1; sub(/:$/, "", network) }
-      }
-      root == "networks:" && /^    external:/ && $2 != "false" { external[network] = 1 }
-      root == "services:" && /^    [^[:space:]#-]/ {
-        field = $1
-        if (field == "network_mode:") special[service] = 1
-        if (service == "webview" && field == "ports:") published = 1
-      }
-      root == "services:" && field == "networks:" && /^      [a-zA-Z0-9_.-]+:/ {
-        key = $1
-        sub(/:$/, "", key)
-        member[service, key] = 1
-        count[service]++
-        networks[key] = 1
-      }
-      END {
-        if (!seen["reader"] || !seen["webview"] || published || special["reader"] || special["webview"]) exit 1
-        if (!count["reader"]) { member["reader", "default"] = 1; networks["default"] = 1 }
-        if (!count["webview"]) member["webview", "default"] = 1
-        for (key in networks) {
-          if (!member["reader", key] || external[key]) continue
-          if (member["webview", key]) { print "shared", key; exit }
-          if (choice == "" || key < choice) choice = key
-        }
-        if (choice == "") exit 1
-        print "reader", choice
-      }
-    '
-  )
-}
-
-# Add the WebView service and Reader URL without regenerating the active project.
-stage_webview_attachment() {
-  local target=$1 destination=$2 network=$3
-  awk -v tag="$target" -v network="$network" '
-    FNR == NR {
-      if (/^  webview:[[:space:]]*$/) {
-        template_service = 1
-        if (network != "") {
-          webview = $0 "\n    networks:\n      " network ": {}\n"
-          next
-        }
-      }
-      if (/^[^[:space:]#]/) template_service = 0
-      if (template_service) {
-        sub(/\{\{WEBVIEW_VERSION\}\}/, tag)
-        webview = webview $0 "\n"
-      }
-      next
-    }
-    # Append to a flow sequence so Compose uses the new value if the key
-    # already appears. Keep quoted brackets and continuation lines intact.
-    function append_flow_url(line, start,    i, c, separator) {
-      for (i = start; i <= length(line); i++) {
-        c = substr(line, i, 1)
-        if (flow_quote != "") {
-          if (flow_quote == "\"" && c == "\\") { i++; continue }
-          if (c != flow_quote) continue
-          if (c == "\047" && substr(line, i + 1, 1) == c) { i++; continue }
-          flow_quote = ""
-          flow_last = "value"
-          continue
-        }
-        if (c ~ /[[:space:]]/) continue
-        if (c == "#" && (i == 1 || substr(line, i - 1, 1) ~ /[[:space:]]/)) break
-        separator = (flow_last == "[" || flow_last == ",")
-        if (c == "]") {
-          flow_sequence = 0
-          return substr(line, 1, i - 1) (separator ? "" : ", ") \
-            "\"REMOTE_WEBVIEW_URL=http://webview:8050\"" substr(line, i)
-        }
-        if (separator && (c == "\"" || c == "\047")) flow_quote = c
-        flow_last = c
-      }
-      return line
-    }
-    function reader_url() {
-      print env_indent (env_list ? "- REMOTE_WEBVIEW_URL=" : "REMOTE_WEBVIEW_URL: ") "http://webview:8050"
-    }
-    function end_environment() {
-      if (environment == 1) { env_indent = "      "; env_list = 0; reader_url() }
-      environment = 0
-    }
-    function end_reader() {
-      end_environment()
-      if (reader && !has_environment) {
-        print "    environment:"
-        env_indent = "      "; env_list = 0; reader_url()
-      }
-      reader = 0
-    }
-    flow_sequence {
-      print append_flow_url($0, 1)
-      next
-    }
-    /^[^[:space:]#]/ {
-      end_reader()
-      services = ($0 ~ /^services:[[:space:]]*(#.*)?$/)
-      if (services) {
-        print
-        printf "%s", webview
-        inserted++
-        next
-      }
-      # The old standalone Reader-only template used the v3.3 schema.
-      if ($0 ~ /^version:[[:space:]]*["\047]?3\.3["\047]?([[:space:]]|$)/) {
-        sub(/["\047]?3\.3["\047]?/, "\"2.3\"")
-      }
-    }
-    services && /^  [^[:space:]#]/ {
-      end_reader()
-      if ($0 ~ /^  webview:[[:space:]]*(#.*)?$/) exit 1
-      reader = ($0 ~ /^  reader:[[:space:]]*(#.*)?$/)
-      if (reader) readers++
-    }
-    reader && environment && /^    [^[:space:]#-]/ { end_environment() }
-    reader && /^    environment:[[:space:]]*\[/ {
-      match($0, /^    environment:[[:space:]]*\[/)
-      flow_sequence = 1
-      flow_last = "["
-      has_environment = 1
-      print append_flow_url($0, RLENGTH + 1)
-      next
-    }
-    reader && /^    environment:[[:space:]]*(&[^[:space:]]+[[:space:]]+)?\{/ {
-      # Merge the original mapping under the new URL so its anchor still
-      # points to the original entries for any other service using it.
-      print "    environment:"
-      print "      REMOTE_WEBVIEW_URL: http://webview:8050"
-      sub(/^    environment:[[:space:]]*/, "      <<: ")
-      print
-      has_environment = 1
-      next
-    }
-    reader && /^    environment:/ {
-      if ($0 !~ /^    environment:[[:space:]]*(#.*)?$/) exit 1
-      environment = 1
-      has_environment = 1
-      print
-      next
-    }
-    environment && /^    +[^[:space:]#]/ {
-      if (environment == 1) {
-        match($0, /^ +/)
-        env_indent = substr($0, 1, RLENGTH)
-        env_list = (substr($0, RLENGTH + 1, 1) == "-")
-        reader_url()
-        environment = 2
-      }
-      if ($0 ~ /^[[:space:]]*(-[[:space:]]+)?["\047]?REMOTE_WEBVIEW_URL([:"\047=[:space:]]|$)/) next
-    }
-    { print }
-    END {
-      end_reader()
-      if (webview == "" || inserted != 1 || readers != 1 || flow_sequence) exit 1
-    }
-  ' "$TEMPLATE_DIR/docker/docker-compose.webview.yaml" "$COMPOSE_FILE" >"$destination"
-}
-
-# ─── 8 → 2. 安装 / 更新 / 指定版本 WebView ───
 update_webview() (
   local webview lookup details old_ref="" old_id old_running old_version target ref image_id
   local reader_ref reader_id reader_running label first=0 reader_attempted=0
-  local new_service=0 network_model network
-  local next="" previous="" version_file="" profile="" TEMPLATE_TMP=""
-  local out failure="" latest=0 restored=1
-  local workspace_token="" workspace_config reconfigure_reader=0
-
-  load_info || return 1
-  require_reality || return 1
-  exec 9>"$STATE_DIR/.reader-deploy.lock" || return 1
-  flock -x 9 || return 1
+  local out failure="" restored=1 snapshot next workspace_token="" profile_changed=0
+  if [[ ! -f $COMPOSE_FILE ]] || ! reader_owned; then
+    print_error "未找到本项目的 Reader，请先通过菜单 1 或 3 安装"
+    return 1
+  fi
+  details=$(docker inspect -f '{{.Config.Image}} {{.Image}} {{.State.Running}}' reader-next) || return 1
+  read -r reader_ref reader_id reader_running <<<"$details"
+  [[ $reader_ref == "$READER_IMAGE:$READER_VERSION" && -n $reader_id ]] || return 1
+  label=$(docker image inspect -f '{{index .Config.Labels "io.reader-next.bundled-webview"}}' "$reader_id") || return 1
+  if [[ $label != 1 ]]; then
+    print_error "当前 Reader 镜像不支持 WebView，请先更新 Reader"
+    return 1
+  fi
+  if ! docker info --format '{{json .SecurityOptions}}' | grep -q 'name=seccomp'; then
+    print_error "当前 Docker 缺少 Chromium 所需的 seccomp 支持"
+    return 1
+  fi
   if webview=$(webview_container); then
     details=$(docker inspect -f '{{.Config.Image}} {{.Image}} {{.State.Running}}' "$webview") || return 1
     read -r old_ref old_id old_running <<<"$details"
@@ -1969,27 +1423,11 @@ update_webview() (
       return 1
     fi
     first=1
-    if [[ ! -f $COMPOSE_FILE ]] || ! reader_owned; then
-      print_error "未找到本项目的 Reader，请先通过菜单 1 安装"
-      return 1
-    fi
-    details=$(docker inspect -f '{{.Config.Image}} {{.Image}} {{.State.Running}}' reader-next) || return 1
-    read -r reader_ref reader_id reader_running <<<"$details"
-    label=$(docker image inspect -f '{{index .Config.Labels "io.reader-next.bundled-webview"}}' "$reader_id") || return 1
-    if [[ $label != 1 ]]; then
-      print_error "当前 Reader 镜像不支持 WebView，请先通过 Reader 管理（菜单 8）中的选项 1 更新 Reader"
-      return 1
-    fi
-    if ! docker info --format '{{json .SecurityOptions}}' | grep -q 'name=seccomp'; then
-      print_error "当前 Docker 缺少 Chromium 所需的 seccomp 支持"
-      return 1
-    fi
   fi
 
   read -rp "请输入 WebView 版本号 [回车=最新版]：" target || return 1
   target=${target//[[:space:]]/}
   if [[ -z $target ]]; then
-    latest=1
     print_info "获取 WebView 最新版本"
     target=$(github_latest_tag "$WEBVIEW_REPO") || {
       print_error "无法访问 GitHub API，可以手动指定版本号"
@@ -2000,90 +1438,38 @@ update_webview() (
   valid_image_tag "$target" || { print_error "WebView 版本无效：$target"; return 1; }
   ref="$WEBVIEW_IMAGE:$target"
 
-  if [[ $first == 1 ]]; then
-    prepare_templates || return 1
-  fi
-  trap '
-    [[ -z $TEMPLATE_TMP ]] || rm -rf -- "$TEMPLATE_TMP"
-    rm -f -- "${next:-}" "${version_file:-}" "${profile:-}" "${previous:-}"
-    if [[ $workspace_token == created ]]; then rm -f -- "$STATE_DIR/webview-verification.env"; fi
-  ' EXIT
-  next=$(mktemp "$STATE_DIR/.webview-compose.XXXXXX") || return 1
-  previous=$(mktemp "$STATE_DIR/.webview-previous.XXXXXX") || return 1
-  version_file=$(mktemp "$STATE_DIR/.webview-version.XXXXXX") || return 1
-  if [[ $first == 1 ]]; then
-    # Reuse a configured service if its container was removed.
-    if ! stage_compose_image webview "" "$ref" "$next"; then
-      new_service=1
-      if ! stage_webview_attachment "$target" "$next" ""; then
-        print_error "无法将 WebView 加入当前 Compose 配置"
-        return 1
+  mkdir -p "$WEBVIEW_DIR" || return 1
+  snapshot=$(mktemp -d "$STATE_DIR/.webview.XXXXXX") || return 1
+  next=$(mktemp "$STATE_DIR/reader/.compose.XXXXXX") || { rmdir "$snapshot"; return 1; }
+  restore_profile() {
+    if [[ $profile_changed == 1 ]]; then
+      if [[ -f $snapshot/profile ]]; then
+        mv -fT "$snapshot/profile" "$PROFILE_FILE" || return 1
+      else
+        rm -f "$PROFILE_FILE" || return 1
       fi
+      profile_changed=0
     fi
-    if [[ ! -f $STATE_DIR/webview-seccomp.json ]]; then
-      profile=$(mktemp "$STATE_DIR/.webview-seccomp.XXXXXX") || return 1
-      cp "$TEMPLATE_DIR/docker/webview-seccomp.json" "$profile" &&
-        mv -fT "$profile" "$STATE_DIR/webview-seccomp.json" || return 1
-      # Keep the new profile for staged validation and remove it on failure.
-      profile="$STATE_DIR/webview-seccomp.json"
+  }
+  trap '
+    rm -f "$next"
+    if [[ -n $snapshot ]]; then
+      restore_profile && rm -rf "$snapshot"
+      if [[ $workspace_token == created ]]; then rm -f "$TOKEN_FILE"; fi
     fi
-  elif ! stage_compose_image webview "$old_ref" "$ref" "$next"; then
-    print_error "WebView 容器与当前 Compose 配置不匹配"
-    return 1
-  fi
-  if ! docker compose version >/dev/null 2>&1 && ! grep -q '^version:' "$next"; then
-    sed -i '1i version: "2.3"' "$next" || return 1
-  fi
-  cp -p "$COMPOSE_FILE" "$previous" && chmod --reference="$COMPOSE_FILE" "$next" &&
-    printf '%s\n' "$target" >"$version_file" || return 1
-  if webview_supports_workspace "$target" && ! workspace_token=$(ensure_webview_workspace_token); then
+  ' EXIT
+  cp -p "$COMPOSE_FILE" "$snapshot/compose" || return 1
+  printf '%s\n' "$target" >"$snapshot/version" || return 1
+  template_file webview/webview-seccomp.json || return 1
+  if [[ -f $PROFILE_FILE ]]; then cp -p "$PROFILE_FILE" "$snapshot/profile" || return 1; fi
+  cp "$TEMPLATE_FILE" "$snapshot/new-profile" &&
+    mv -fT "$snapshot/new-profile" "$PROFILE_FILE" || return 1
+  profile_changed=1
+  workspace_token=$(ensure_webview_workspace_token) || {
     print_error "无法生成或读取 WebView 工作区验证密钥"
     return 1
-  fi
-  if [[ $first == 1 ]]; then
-    network_model=$(webview_attachment_network "$next") || network_model=""
-    if [[ $new_service == 1 && $network_model == reader\ * ]]; then
-      network=${network_model#reader }
-      if ! stage_webview_attachment "$target" "$next" "$network"; then
-        print_error "无法将 WebView 加入 Reader 的 Compose 网络"
-        return 1
-      fi
-      if ! docker compose version >/dev/null 2>&1 && ! grep -q '^version:' "$next"; then
-        sed -i '1i version: "2.3"' "$next" || return 1
-      fi
-      network_model=$(webview_attachment_network "$next") || network_model=""
-    fi
-    if [[ $network_model != shared\ * ]]; then
-      print_error "Reader 和 WebView 需要共享本项目的 Compose 网络，且 WebView 不能发布主机端口"
-      return 1
-    fi
-  elif ! compose_file "$next" config -q; then
-    print_error "Docker Compose 配置校验失败"
-    return 1
-  fi
-
-  if [[ -n $workspace_token ]]; then
-    if ! workspace_config=$(stage_webview_workspace_env "$next"); then
-      print_error "无法配置 WebView 工作区验证，请检查验证密钥文件和 Compose 配置"
-      return 1
-    fi
-    if ! webview_workspace_env_matches "$next"; then
-      print_error "Reader 和 WebView 未读取同一份验证密钥，请检查 Compose 中是否有覆盖 WEBVIEW_INTERACTIVE_TOKEN 的设置"
-      return 1
-    fi
-    if [[ $workspace_config == changed || $workspace_token == created ]]; then
-      reconfigure_reader=1
-      if [[ $first == 0 ]] && docker inspect reader-next >/dev/null 2>&1; then
-        if ! reader_owned ||
-           ! details=$(docker inspect -f '{{.Config.Image}} {{.Image}} {{.State.Running}}' reader-next); then
-          print_error "无法确认 Reader 容器归属，无法同步验证配置"
-          return 1
-        fi
-        read -r reader_ref reader_id reader_running <<<"$details"
-      fi
-    fi
-  fi
-
+  }
+  render_compose "$next" "$READER_VERSION" "$target" || return 1
   print_info "下载 WebView 镜像 $ref"
   if ! docker pull "$ref"; then
     print_error "WebView 镜像拉取失败：$ref"
@@ -2094,20 +1480,6 @@ update_webview() (
     print_error "无法读取 WebView 镜像：$ref"
     return 1
   fi
-  if [[ $reconfigure_reader == 0 && $ref == "$old_ref" && $image_id == "$old_id" ]] &&
-     reader_service_ready webview "$ref" "$image_id"; then
-    if ! mv -fT "$version_file" "$STATE_DIR/webview-version"; then
-      print_error "保存 WebView 版本失败"
-      return 1
-    fi
-    if [[ $latest == 1 ]]; then
-      print_ok "WebView 已是最新版 $old_version"
-    else
-      print_ok "WebView 已是 $old_version"
-    fi
-    return 0
-  fi
-
   if ! mv -fT "$next" "$COMPOSE_FILE"; then
     [[ $ref != "$old_ref" ]] || docker image tag "$old_id" "$old_ref"
     print_error "无法替换 WebView Compose 配置"
@@ -2118,7 +1490,7 @@ update_webview() (
     failure="WebView 启动失败"
   elif ! reader_service_ready webview "$ref" "$image_id"; then
     failure="WebView $target 未通过健康检查"
-  elif [[ $first == 1 || ( $reconfigure_reader == 1 && -n ${reader_id:-} ) ]]; then
+  elif [[ $first == 1 || ( ${workspace_token} == created && -n ${reader_id:-} ) ]]; then
     # Reuse the actual installed Reader image even if its tag moved.
     if [[ $(docker image inspect -f '{{.Id}}' "$reader_ref" 2>/dev/null) != "$reader_id" ]] &&
        ! docker image tag "$reader_id" "$reader_ref"; then
@@ -2133,7 +1505,7 @@ update_webview() (
       fi
     fi
   fi
-  if [[ -z $failure ]] && ! mv -fT "$version_file" "$STATE_DIR/webview-version"; then
+  if [[ -z $failure ]] && ! mv -fT "$snapshot/version" "$VERSION_FILE"; then
     failure="保存 WebView 版本失败"
   fi
   if [[ -n $failure ]]; then
@@ -2142,13 +1514,13 @@ update_webview() (
       print_error "未能清理本次创建的 WebView 容器"
       restored=0
     fi
-    if ! mv -fT "$previous" "$COMPOSE_FILE"; then
-      print_error "无法恢复 Compose 文件，原配置保存在 $previous"
-      previous=""
-      profile=""
+    if ! mv -fT "$snapshot/compose" "$COMPOSE_FILE"; then
+      print_error "无法恢复 Compose 文件，原配置保存在 $snapshot/compose"
+      snapshot=""
       workspace_token=""
       return 1
     fi
+    restore_profile || restored=0
     if [[ $reader_attempted == 1 ]] && ! restore_compose_service reader "$reader_ref" "$reader_id" "$reader_running"; then
       restored=0
     fi
@@ -2162,7 +1534,7 @@ update_webview() (
     fi
     return 1
   fi
-  profile=""
+  profile_changed=0
   workspace_token=""
   if [[ $first == 1 ]]; then
     print_ok "WebView $target 已安装"
@@ -2194,8 +1566,6 @@ docker_package_version() {
 # ─── 11. 更新 / 指定版本 Docker ───
 update_docker() {
   local pkgs=() apt_options=(--only-upgrade --no-remove) p old new package source requested version installed
-  load_info || return 1
-  require_reality || return 1
   if ! command -v docker >/dev/null 2>&1; then
     print_error "没有安装 Docker"
     return 1
@@ -2285,17 +1655,15 @@ update_docker() {
   echo -e "Reader：$(container_state reader-next)  $(reader_version)"
 }
 
-# ─── 12. 重新申请证书 ───
+# ─── 重新申请证书 ───
 reissue_cert() {
-  load_info || return 1
-  require_reality || return 1
   systemctl stop caddy
   rm -rf "$CADDY_DATA"/certificates/*/"$DOMAIN"
   systemctl start caddy
   wait_for_cert
 }
 
-# ─── 13. 更新 Linux 内核 ───
+# ─── 6. 更新 Linux 内核 ───
 # 已安装的具体版本内核包里，除了新内核和正在运行的内核，其余都删掉
 kernel_packages_to_remove() {
   local new_ver=$1 running=$2 pkg ver
@@ -2388,7 +1756,7 @@ update_kernel() {
   fi
 }
 
-# ─── 14. BBR ───
+# ─── 7. BBR ───
 install_bbr() {
   local dir
   dir=$(mktemp -d)
@@ -2402,7 +1770,7 @@ install_bbr() {
   rm -rf "$dir"
 }
 
-# ─── 3. 升级脚本 ───
+# ─── 0. 升级脚本 ───
 # $1 比 $2 新时返回成功
 version_gt() {
   [[ $1 != "$2" && $(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1) == "$1" ]]
@@ -2410,7 +1778,7 @@ version_gt() {
 
 update_script() {
   local self tmp latest
-  if [[ -d $SCRIPT_DIR/.git ]]; then
+  if [[ -e $SCRIPT_DIR/.git ]]; then
     print_warn "这是克隆下来的仓库，请在 $SCRIPT_DIR 里用 git pull 更新"
     return 0
   fi
@@ -2447,96 +1815,118 @@ update_script() {
 
 # ─── 菜单 ───
 show_menu() {
-  # 标题缩进 3 格
-  echo -e "   Mihomo + Reality + Caddy + Reader 一键安装脚本 ${Red}[${SCRIPT_VERSION}]${Font}"
-  echo -e "   https://github.com/1432433gg/mihomo-next"
+  local kernel='更新 Linux 内核'
+  [[ $OS_ID == debian ]] || kernel+='（仅 Debian）'
+  echo -e "   Mihomo Next 一键安装脚本 ${Red}[${SCRIPT_VERSION}]${Font}"
+  echo "   https://github.com/1432433gg/mihomo-next"
+  deployment_line
   echo
-  echo -e "—————— 安装 ——————"
-  echo -e "${Green}1.${Font}  安装（Mihomo + Reality + Caddy + Reader）"
+  echo "—————— 安装 ——————"
+  echo -e "${Green}1.${Font}  安装（Mihomo + VLESS Reality + Caddy + Reader）"
   echo -e "${Green}2.${Font}  安装（Mihomo + Shadowsocks 2022）"
-  echo -e "${Green}3.${Font}  升级 脚本"
-  echo -e "—————— 配置变更 ——————"
-  echo -e "${Green}4.${Font}  修改 UUID / 密码"
-  echo -e "${Green}5.${Font}  修改端口"
-  echo -e "—————— 查看信息 ——————"
-  echo -e "${Green}6.${Font}  查看连接信息"
-  echo -e "${Green}7.${Font}  查看服务运行状态"
-  echo -e "—————— 其他 ——————"
-  echo -e "${Green}8.${Font}  Reader 管理"
-  echo -e "${Green}9.${Font}  更新 / 指定版本 Mihomo"
-  echo -e "${Green}10.${Font} 更新 / 指定版本 Caddy"
-  echo -e "${Green}11.${Font} 更新 / 指定版本 Docker"
-  echo -e "${Green}12.${Font} 重新申请 SSL 证书"
-  if [[ $OS_ID == debian ]]; then
-    echo -e "${Green}13.${Font} 更新 Linux 内核"
-  else
-    echo -e "${Green}13.${Font} 更新 Linux 内核（仅 Debian）"
-  fi
-  echo -e "${Green}14.${Font} 安装 BBR 加速"
-  echo -e "${Green}0.${Font}  退出"
+  echo -e "${Green}3.${Font}  安装（Caddy + Reader）"
+  echo "—————— 管理 ——————"
+  echo -e "${Green}4.${Font}  管理 Deployment"
+  echo -e "${Green}5.${Font}  查看 Deployment"
+  echo "—————— 系统 ——————"
+  echo -e "${Green}6.${Font}  $kernel"
+  echo -e "${Green}7.${Font}  安装 BBR 加速"
+  echo -e "${Green}0.${Font}  升级 脚本"
 }
 
-menu() {
-  local menu_num mode
-  is_root
-  detect_system
-  while :; do
-    show_menu
-    read -rp "请输入数字：" menu_num || return 0
-    case "$menu_num" in
-      4|5|6|8|9|10|11|12)
-        mode=$(installed_mode) || mode=""
-        if [[ $mode != reality && $mode != ss ]]; then
-          if [[ $menu_num == 6 ]]; then
-            echo "未找到安装信息，请先安装（菜单 1 或 2）"
-          else
-            echo "请先通过菜单 1 或 2 完成安装"
-          fi
-          echo
-          continue
-        fi
-        ;;
-    esac
-    if [[ $menu_num == 8 ]]; then
-      echo
-      echo "Reader 管理"
-      echo -e "${Green}1.${Font} 更新 / 指定版本 Reader"
-      echo -e "${Green}2.${Font} 安装 / 更新 / 指定版本 WebView"
-      echo -e "${Green}0.${Font} 返回主菜单"
-      read -rp "请输入数字：" menu_num || return 0
-      case "$menu_num" in
-        1) update_reader ;;
-        2) update_webview ;;
-        0) continue ;;
-        *) print_error "请输入正确的数字" ;;
-      esac
-      return $?
-    fi
-    break
-  done
-  case "$menu_num" in
-    1) install_all ;;
-    2) install_ss ;;
-    3) update_script ;;
-    4) modify_uuid ;;
-    5) modify_port ;;
-    6) show_info ;;
-    7)
-      echo
-      show_status
-      ;;
-    9) update_mihomo ;;
-    10) update_caddy ;;
-    11) update_docker ;;
-    12) reissue_cert ;;
-    13) update_kernel ;;
-    14) install_bbr ;;
-    0) exit 0 ;;
-    *) print_error "请输入正确的数字" ;;
+management_menu() {
+  local selection
+  local -a actions=()
+  add_action() {
+    actions+=("$1")
+    echo -e "${Green}${#actions[@]}.${Font}  $2"
+  }
+  deployment_line
+  echo "—————— 管理 Deployment ——————"
+  if [[ $PROXY == vless ]]; then
+    add_action modify_credential '修改 UUID'
+    add_action vless "修改端口（当前 $VLESS_PORT，VLESS 和 Reader 共用）"
+  elif [[ $PROXY == ss ]]; then
+    add_action modify_credential '修改 SS 密码'
+    add_action ss "修改 SS 端口（当前 $SS_PORT）"
+  fi
+  if has_reader; then
+    if [[ $PROXY != vless ]]; then add_action reader "修改 Reader 端口（当前 $READER_PUBLIC_PORT）"; fi
+    add_action reissue_cert '重新申请 SSL 证书'
+  fi
+  if [[ -n $PROXY ]]; then add_action update_mihomo '更新 / 指定版本 Mihomo'; fi
+  if has_reader; then
+    add_action update_caddy '更新 / 指定版本 Caddy'
+    add_action update_docker '更新 / 指定版本 Docker'
+    add_action update_reader '更新 / 指定版本 Reader'
+    add_action update_webview '安装 / 更新 / 指定版本 WebView'
+  fi
+  echo -e "${Green}0.${Font}  返回主菜单"
+  read -rp "请输入数字：" selection || return 0
+  if [[ $selection == 0 ]]; then back=1; return 0; fi
+  if [[ ! $selection =~ ^[1-9]$ ]] || (( selection > ${#actions[@]} )); then
+    print_error "请输入正确的数字"
+    return 1
+  fi
+  local action=${actions[selection-1]}
+  case $action in
+    vless|reader|ss) modify_port "$action" ;;
+    *) "$action" ;;
   esac
 }
 
-# 被 source 时（测试用）不执行菜单
+menu() (
+  local choice back=0
+  is_root
+  detect_system
+  # Serialize against other installer invocations without creating a lock file.
+  exec 9<"${STATE_DIR%/*}" || return 1
+  flock -x 9 || return 1
+  load_info || { print_error "安装记录无效，请检查 $INFO_FILE"; return 1; }
+  while :; do
+    show_menu
+    read -rp "请输入数字：" choice || return 0
+    if [[ $choice =~ ^[1-5]$ && -e $STATE_DIR/info.conf ]]; then
+      print_error "这是旧版本的安装，请重装系统后再使用 1.2.0"
+      return 1
+    fi
+    case $choice in
+      0) exec 9<&-; update_script; return $? ;;
+      4|5)
+        if [[ ! -f $INFO_FILE ]]; then
+          echo "请先通过菜单 1、2 或 3 完成安装"
+          return 0
+        fi ;;
+      1|2|3|6|7) ;;
+      *) print_error "请输入正确的数字"; return 1 ;;
+    esac
+    if [[ $choice == 5 ]]; then
+      echo "—————— 查看 Deployment ——————"
+      deployment_line
+      show_info
+      show_status
+      return $?
+    fi
+    if [[ -z $TEMPLATE_DIR ]]; then
+      TEMPLATE_DIR=$(mktemp -d) || return 1
+      trap 'rm -rf -- "$TEMPLATE_DIR"' EXIT
+    fi
+    case $choice in
+      1) install_deployment vless ;;
+      2) install_deployment ss ;;
+      3) install_deployment reader ;;
+      4)
+        back=0
+        management_menu || return 1
+        if (( back )); then continue; fi
+        return 0 ;;
+      6) update_kernel ;;
+      7) install_bbr ;;
+    esac
+    return $?
+  done
+)
+
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   menu "$@"
 fi

@@ -7,53 +7,53 @@ root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 export COMPOSE_ANSI=never
 
-fail() { printf 'FAIL [%s/%s]: %s\n' "$entry" "$name" "$*" >&2; tail -n 25 "$calls" >&2; exit 1; }
-expect() { "$@" || fail "expected: $*"; }
-reject() { if "$@"; then fail "unexpected: $*"; fi; }
+fail() { echo "FAIL $entry $name: $*" >&2; cat "$root/output" "$calls" >&2; exit 1; }
 has() { grep -Fq -- "$1" "$2"; }
-clear_calls() { : >"$calls"; }
-no_webview_actions() {
-  reject grep -Eq 'pull .*/webview-next:|^compose (up|stop|rm).*webview' "$calls"
-}
-
 reset() {
   name=$1
-  STATE_DIR="$root/$entry-$name"
-  mkdir -p "$STATE_DIR"
-  COMPOSE_FILE=$STATE_DIR/docker-compose.yaml
-  READER_ENV=$STATE_DIR/reader.env
-  INFO_FILE=$STATE_DIR/info.conf
-  calls=$STATE_DIR/calls
-  fixture_mode=reality
+  local host=$root/$entry-$name
+  mkdir -p "$host"
+  STATE_DIR=$host/mihomo-next
+  state_paths
+  MIHOMO_CONF_DIR=$host/mihomo
+  MIHOMO_CONF=$MIHOMO_CONF_DIR/config.yaml
+  MIHOMO_SERVICE=$host/mihomo.service
+  MIHOMO_BIN=$host/mihomo-bin
+  CADDY_CONF_DIR=$host/caddy
+  CADDY_CONF=$CADDY_CONF_DIR/caddy.json
+  CADDY_SERVICE=$host/caddy.service
+  CADDY_BIN=$host/caddy-bin
+  CADDY_DATA=$host/certificates
+  calls=$root/calls
+  downloads=$root/downloads
   fixture_os=debian
-  READER_VERSION=latest
-  unset READER_INSTALL_VERSION
-  printf 'persistent Reader data\n' >"$STATE_DIR/reader-data"
-  clear_calls
+  missing=""
+  busy=""
+  : >"$calls"
+  : >"$downloads"
+  : >"$root/output"
 }
 
-# Intercept system preparation, keeping the installer menu and deployment code.
 is_root() { :; }
-detect_system() { OS_ID=$fixture_os; }
-check_install_mode() { :; }
-read_domain() { DOMAIN=example.invalid; }
-read_port() { PORT=443; }
+detect_system() { OS_ID=$fixture_os; OS_CODENAME=bookworm; }
 install_deps() { :; }
-domain_check() { :; }
-configure_chrony() { :; }
-install_docker() { :; }
-prepare_reality_ports() { :; }
+domain_check() { [[ $DOMAIN == example.invalid ]]; }
+configure_chrony() { echo sync >>"$calls"; configure_chrony_file "$root/chrony"; }
 disable_firewall() { :; }
-configure_reality_ingress() { :; }
-finish_reality_reinstall() { :; }
+install_docker() { echo docker-install >>"$calls"; }
+install_mihomo() { echo install-mihomo >>"$calls"; }
+install_caddy() { echo install-caddy >>"$calls"; }
+check_caddy_config() { [[ ! -f $root/fail-caddy ]]; }
+check_mihomo_config() { :; }
+systemctl() { echo "$*" >>"$calls"; }
+port_in_use() { [[ $1 == "$busy" ]]; }
+get_public_ip() { echo 192.0.2.10; }
+new_ss_password() { echo AAECAwQFBgcICQoLDA0ODw==; }
+new_uuid() { echo 11111111-1111-4111-8111-111111111111; }
+generate_keys() { PRIVATE_KEY=test-private; PUBLIC_KEY=test-public; }
 wait_for_cert() { :; }
-show_info() { :; }
-systemctl() { :; }
 flock() { [[ "$*" == '-x 9' ]]; }
 sleep() { :; }
-save_info() { printf '%s\n' "$READER_VERSION" >"$INFO_FILE"; }
-load_info() { MODE=$fixture_mode; [[ -f $INFO_FILE ]]; }
-installed_mode() { printf '%s\n' "$fixture_mode"; }
 service_state() { echo running; }
 mihomo_current_version() { echo fixture; }
 caddy_current_version() { echo fixture; }
@@ -66,8 +66,8 @@ congestion_state() { echo fixture; }
 github_latest_tag() { echo "latest $1" >>"$calls"; echo v1.1.0; }
 
 image_id() {
-  if [[ -f $STATE_DIR/${1##*/}.tag ]]; then
-    cat "$STATE_DIR/${1##*/}.tag"
+  if [[ -f $STATE_DIR/${1##*:}.tag ]]; then
+    cat "$STATE_DIR/${1##*:}.tag"
   else
     printf 'sha256:%s-%s\n' "${1##*/}" default
   fi
@@ -78,11 +78,11 @@ docker() {
     compose) shift; [[ $entry == plugin ]] && mock_compose "$@" ;;
     pull)
       echo "pull $2" >>"$calls"
-      [[ $2 != *:missing ]] && echo "sha256:${2##*/}-default" >"$STATE_DIR/${2##*/}.tag"
+      [[ $2 != *:missing ]] && echo "sha256:${2##*/}-default" >"$STATE_DIR/${2##*:}.tag"
       ;;
     image)
       if [[ $2 == tag ]]; then
-        echo "$3" >"$STATE_DIR/${4##*/}.tag"
+        echo "$3" >"$STATE_DIR/${4##*:}.tag"
       elif [[ $4 == '{{.Id}}' ]]; then
         image_id "$5"
       else
@@ -111,7 +111,7 @@ docker() {
         *com.docker.compose.project*) echo reader-next ;;
         *State.Health*)
           if [[ -f $STATE_DIR/check-first-attach-readiness ]]; then
-            [[ ! -e $STATE_DIR/webview-version ]] || return 1
+            [[ ! -e $VERSION_FILE ]] || return 1
             printf 'readiness %s %s\n' "$service" "$health" >>"$calls"
           fi
           echo "$health"
@@ -137,7 +137,6 @@ mock_compose() {
   if [[ $1 == version ]]; then return 0; fi
   [[ $1 == -p && $2 == reader-next && $3 == -f ]] || return 1
   local file=$4 service ref id old_running health running generation=0 cli_path=$4
-  local token_env=$STATE_DIR/webview-verification.env
   shift 4
   service=${!#}
   case "$1" in
@@ -145,19 +144,6 @@ mock_compose() {
       if [[ -n $validator ]]; then
         if command -v cygpath >/dev/null; then cli_path=$(cygpath -aw "$file"); fi
         "$validator" -p reader-next -f "$cli_path" "$@" 2>>"$calls"
-      elif [[ $# == 1 ]]; then
-        if [[ -f $token_env ]] && has webview-verification.env "$file"; then
-          sed -n -E '/^services:|^  (reader|webview):/p' "$file" | awk '
-            NR == FNR { sub(/^[^=]+=/, ""); token = $0; next }
-            { print }
-            /^  (reader|webview):/ {
-              print "    environment:"
-              print "      WEBVIEW_INTERACTIVE_TOKEN: " token
-            }
-          ' "$token_env" -
-        else
-          cat "$file"
-        fi
       else
         has '  reader:' "$file"
       fi
@@ -198,7 +184,7 @@ mock_compose() {
       ;;
     stop)
       echo "compose $*" >>"$calls"
-      sed -i 's/ true [^ ]* / false exited /' "$STATE_DIR/$service.container"
+      sed -i -E 's/ (true|false) [^ ]* / false exited /' "$STATE_DIR/$service.container"
       ;;
     rm)
       echo "compose $*" >>"$calls"
@@ -208,460 +194,297 @@ mock_compose() {
   esac
 }
 
-run_ok() { menu <<<"$1" >"$STATE_DIR/menu.log" 2>&1 || { cat "$STATE_DIR/menu.log" >&2; fail "menu $1 failed"; }; }
-run_fail() { if menu <<<"$1" >"$STATE_DIR/menu.log" 2>&1; then fail "menu $1 succeeded"; fi; }
-install_reader() { READER_INSTALL_VERSION=$1; run_ok 1; }
-install_webview() { run_ok $'8\n2\nv1.0.0'; }
-snapshot() { cp "$COMPOSE_FILE" "$STATE_DIR/before.yaml"; }
-config_unchanged() { expect cmp -s "$COMPOSE_FILE" "$STATE_DIR/before.yaml"; }
-data_intact() { expect has 'persistent Reader data' "$STATE_DIR/reader-data"; }
 
-resolved_service() {
-  awk -v service="$1" '
-    /^[^[:space:]]/ { services = ($0 == "services:"); selected = 0 }
-    services && /^  [^[:space:]]/ { selected = ($1 == service ":") }
-    selected { print }
-  ' "$2"
+
+run_ok() {
+  : >"$calls"
+  : >"$downloads"
+  menu <<<"$1" >"$root/output" 2>&1 || fail "menu $1"
 }
+run_fail() {
+  : >"$calls"
+  : >"$downloads"
+  if menu <<<"$1" >"$root/output" 2>&1; then fail "accepted $1"; fi
+}
+requests() {
+  printf '%s: ' "$name"
+  sort "$downloads" | paste -sd ' ' -
+  diff -u <(printf '%s\n' "$@" | sed '/^$/d' | sort) <(sort "$downloads") || fail 'template set or multiplicity'
+}
+wget() {
+  [[ $4 == -O && $6 == "$REPO_RAW/"* ]] || return 1
+  local path=${6#"$REPO_RAW/"}
+  echo "$path" >>"$downloads"
+  [[ $path != "${missing:-}" ]] && cp "$repo/$path" "$5"
+}
+: >"$root/chrony"
+
+entry=menu
+validator=""
+SCRIPT_DIR=$root/no-local-templates
+capture() {
+  echo "=== $name $1 ==="
+  sed -E 's/\x1B\[[0-9;]*[mK]//g' "$root/output"
+}
+fingerprint() {
+  (cd "$STATE_DIR/.." && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+}
+unchanged() {
+  local before after
+  before=$(fingerprint)
+  run_fail "$1"
+  after=$(fingerprint)
+  [[ $before == "$after" && ! -s $calls && ! -s $downloads ]] || fail "mutation on refusal $1"
+  echo "refused $name $1 before=$before after=$after"
+}
+check_management() {
+  local row i=0
+  for row in "$@"; do
+    ((i+=1))
+    printf '%d.  %s\n' "$i" "$row"
+  done >"$root/expected-menu"
+  echo '0.  返回主菜单' >>"$root/expected-menu"
+  sed -E 's/\x1B\[[0-9;]*[mK]//g' "$root/output" |
+    sed -n '/^—————— 管理 Deployment ——————$/,/^0\.  返回主菜单$/{ /^——————/!p; }' >"$root/actual-menu"
+  diff -u "$root/expected-menu" "$root/actual-menu" || fail management
+}
+mihomo_item='更新 / 指定版本 Mihomo'
+cert_item='重新申请 SSL 证书'
+reader_items=('更新 / 指定版本 Caddy' '更新 / 指定版本 Docker' '更新 / 指定版本 Reader' '安装 / 更新 / 指定版本 WebView')
+ss_items=('修改 SS 密码' '修改 SS 端口（当前 15000）')
+reset fresh
+run_ok 4
+has '请先通过菜单 1、2 或 3 完成安装' "$root/output"
+capture fresh
+fixture_os=ubuntu
+run_ok 5
+has '更新 Linux 内核（仅 Debian）' "$root/output"
+capture ubuntu
+run_fail invalid
+has '请输入正确的数字' "$root/output"
+[[ $(grep -c '一键安装脚本' "$root/output") == 1 ]]
+reset legacy
+mkdir -p "$STATE_DIR"
+echo 'MODE=reality' >"$STATE_DIR/info.conf"
+for choice in 1 2 3 4 5; do
+  unchanged "$choice"
+  has '这是旧版本的安装，请重装系统后再使用 1.2.0' "$root/output"
+done
+capture legacy
+
+common=system/chrony-google.conf
+reader=(reader/reader.env reader/docker-compose.yaml caddy/caddy.service caddy/caddy.json)
+ss=(mihomo/shadowsocks-2022.yaml mihomo/mihomo.service)
+vless=(mihomo/vless-reality.yaml mihomo/mihomo.service)
+for name in vless ss reader; do
+  reset "$name"
+  case $name in
+    vless) choice=1; label='VLESS Reality'
+      run_ok $'1\nexample.invalid\n443'
+      requests "$common" "${vless[@]}" "${reader[@]}"
+      has '127.0.0.1:8443' "$CADDY_CONF"
+      unchanged 2; unchanged 3 ;;
+    ss) choice=2; label='Shadowsocks 2022'
+      run_ok $'2\n15000'
+      requests "$common" "${ss[@]}"
+      [[ ! -e $CADDY_CONF && ! -e $COMPOSE_FILE ]]
+      unchanged 1 ;;
+    reader) choice=3; label=Reader
+      run_ok $'3\nexample.invalid\n'
+      requests "$common" "${reader[@]}"
+      has 'tcp4/:443' "$CADDY_CONF"
+      [[ ! -e $MIHOMO_CONF ]]
+      unchanged 1 ;;
+  esac
+  cp "$INFO_FILE" "$root/expected"
+  run_ok "$choice"
+  cmp "$root/expected" "$INFO_FILE"
+  run_ok $'4\n0\n5'
+  capture "$label"
+  has "$label" "$root/output"
+  [[ $(grep -c '一键安装脚本' "$root/output") == 2 ]]
+  case $name in
+    vless)
+      check_management '修改 UUID' '修改端口（当前 443，VLESS 和 Reader 共用）' "$cert_item" "$mihomo_item" "${reader_items[@]}"
+      has 'UUID：' "$root/output"
+      run_ok $'4\n1\n22222222-2222-4222-8222-222222222222'
+      requests mihomo/vless-reality.yaml
+      has '22222222-2222' "$MIHOMO_CONF"
+      if has 'restart caddy' "$calls"; then fail 'UUID restarted caddy'; fi
+      run_ok $'4\n2\n10443'
+      requests mihomo/vless-reality.yaml caddy/caddy.json
+      has '10443' "$MIHOMO_CONF"
+      has 'host}:10443' "$CADDY_CONF"
+      continue ;;
+    ss)
+      check_management "${ss_items[@]}" "$mihomo_item"
+      if has 'Docker：' "$root/output"; then fail 'SS shows Docker'; fi
+      unchanged $'3\nexample.invalid\n15000'
+      run_ok $'3\nexample.invalid\n10443'
+      requests "${reader[@]}"
+      if has 'restart mihomo' "$calls"; then fail 'restarted SS'; fi ;;
+    reader)
+      check_management '修改 Reader 端口（当前 443）' "$cert_item" "${reader_items[@]}"
+      if has 'Mihomo：' "$root/output"; then fail 'Reader shows Mihomo'; fi
+      unchanged $'2\n443'
+      run_ok $'2\n15000'
+      requests "${ss[@]}"
+      if grep -Eq 'restart caddy|compose up' "$calls"; then fail 'restarted Reader'; fi ;;
+  esac
+  if grep -Eq 'sync|docker-install' "$calls"; then fail 'repeated setup'; fi
+  unchanged 1
+done
+
+name=combined
+run_ok $'4\n0\n5'
+capture combined
+check_management "${ss_items[@]}" '修改 Reader 端口（当前 443）' "$cert_item" "$mihomo_item" "${reader_items[@]}"
+has 'Shadowsocks 2022 + Reader' "$root/output"
+has '密码：' "$root/output"
+has 'https://example.invalid' "$root/output"
+run_ok $'4\n1\nAAAAAAAAAAAAAAAAAAAAAA=='
+requests mihomo/shadowsocks-2022.yaml
+has 'AAAAAAAAAAAAAAAAAAAAAA==' "$INFO_FILE"
+run_ok $'4\n2\n15555'
+requests mihomo/shadowsocks-2022.yaml
+has '15555' "$MIHOMO_CONF"
+run_ok $'4\n3\n5443'
+requests caddy/caddy.json
+has 'tcp4/:5443' "$CADDY_CONF"
+has 'host}:5443' "$CADDY_CONF"
+has '15555' "$MIHOMO_CONF"
+run_ok 5
+has 'https://example.invalid:5443' "$root/output"
+requests
+busy=15432
+unchanged $'4\n2\n15432'
+unchanged $'4\n3\n15555'
+busy=""
+run_ok $'4\n5\n1.19.34'
+requests
+run_ok $'4\n6\n2.11.9'
+requests caddy/caddy.json
+(
+  update_docker() { echo 'docker update'; }
+  run_ok $'4\n7'
+  has 'docker update' "$root/output"
+  requests
+)
+run_ok $'4\n8\n1.2.1'
+requests reader/docker-compose.yaml
+run_ok $'4\n4'
+requests
+has 'start caddy' "$calls"
+run_fail $'4\n10'
+has '请输入正确的数字' "$root/output"
+for port in 80 8080 5443; do
+  reset "conflict-$port"
+  busy=$port
+  run_fail $'3\nexample.invalid\n5443'
+  [[ ! -e $STATE_DIR && ! -s $calls && ! -s $downloads ]]
+done
+reset archive
+APT_SOURCES_DIR=$root/sources
+APT_SOURCES_LIST=$root/sources.list
+APT_CONF_DIR=$root/apt.conf.d
+OS_ID=debian
+TEMPLATE_DIR=$root/cache
+for OS_CODENAME in bookworm bullseye buster; do
+  rm -f "$APT_SOURCES_LIST"
+  : >"$downloads"
+  TEMPLATE_DIR=$root/cache-$OS_CODENAME
+  use_archive_sources
+  if [[ $OS_CODENAME == bookworm ]]; then requests; else requests system/apt-archive.list; fi
+done
+: >"$downloads"
+template_file system/chrony-google.conf
+template_file system/chrony-google.conf
+requests system/chrony-google.conf
+missing=caddy/caddy.json
+if template_file "$missing" >"$root/output"; then fail 'missing accepted'; fi
+has "下载配置模板失败：$REPO_RAW/$missing" "$root/output"
+echo 'PASS deployment combinations, refusals, version selection, port isolation, archive and template cache'
+
+(
+  update_kernel() { echo test-kernel; }
+  install_bbr() { echo test-bbr; }
+  update_script() { echo test-update; }
+  for command in '6 test-kernel' '7 test-bbr' '0 test-update'; do
+    run_ok "${command% *}"$'\n5'
+    has "${command#* }" "$root/output"
+    [[ $(grep -c '一键安装脚本' "$root/output") == 1 ]]
+  done
+  echo 'PASS one action per launch, menu 6, 7, 0 dispatch'
+)
+
+TEMPLATE_DIR=""
+SCRIPT_DIR=$repo
 
 for entry in plugin standalone; do
   if [[ $entry == plugin ]]; then validator=${COMPOSE_V2:-}; else validator=${COMPOSE_V1:-}; fi
-
-  for tag in latest 1.2.1; do
-    reset "fresh-$tag"
-    if [[ $tag == latest ]]; then run_ok 1; else install_reader "$tag"; fi
-    expect has "$READER_IMAGE:$tag" "$COMPOSE_FILE"
-    reject has '  webview:' "$COMPOSE_FILE"
-    no_webview_actions
-  done
-  printf 'PASS %s AC-01 default and compatible fresh installs\n' "$entry"
-
-  reset reader-only
-  install_reader 1.2.0
-  printf 'stale\n' >"$STATE_DIR/webview-version"
-  clear_calls
-  run_ok $'8\n1\nv1.2.1'
-  expect has "$READER_IMAGE:1.2.1" "$COMPOSE_FILE"
-  expect has 'stale' "$STATE_DIR/webview-version"
-  reject has '  webview:' "$COMPOSE_FILE"
-  no_webview_actions
-
-  reset legacy-combined
-  install_reader 1.2.1
-  install_webview
-  if [[ $entry == standalone ]]; then printf 'version: "2.3"\n' >"$COMPOSE_FILE"; else : >"$COMPOSE_FILE"; fi
-  sed 's/{{READER_VERSION}}/1.2.1/g; s/{{WEBVIEW_VERSION}}/1.0.0/g' "$repo/docker/docker-compose.webview.yaml" >>"$COMPOSE_FILE"
-  cp "$STATE_DIR/webview.container" "$STATE_DIR/webview.expected"
-  clear_calls
-  run_ok $'8\n1\n1.2.1'
-  expect cmp -s "$STATE_DIR/webview.expected" "$STATE_DIR/webview.container"
-  no_webview_actions
-  sed -i 's/ true healthy / false exited /' "$STATE_DIR/webview.container"
-  cp "$STATE_DIR/webview.container" "$STATE_DIR/webview.expected"
-  snapshot
-  for tag in 1.2.0 1.2.1; do
-    clear_calls
-    run_ok "$(printf '8\n1\n%s' "$tag")"
-    expect has "$READER_IMAGE:$tag" "$COMPOSE_FILE"
-    expect cmp -s "$STATE_DIR/webview.expected" "$STATE_DIR/webview.container"
-    diff -u <(sed '/^    image: .*reader-next:/d' "$STATE_DIR/before.yaml") \
-      <(sed '/^    image: .*reader-next:/d' "$COMPOSE_FILE") || fail 'changed existing Compose settings'
-    no_webview_actions
-  done
-  clear_calls
-  run_ok 1
-  expect cmp -s "$STATE_DIR/webview.expected" "$STATE_DIR/webview.container"
-  no_webview_actions
-  # The existing project stays intact even when its Reader container was removed.
-  rm "$STATE_DIR/reader.container"
-  clear_calls
-  run_ok $'8\n1\n1.2.0'
-  expect has "$READER_IMAGE:1.2.0" "$COMPOSE_FILE"
-  expect has "$WEBVIEW_IMAGE:1.0.0" "$COMPOSE_FILE"
-  expect cmp -s "$STATE_DIR/webview.expected" "$STATE_DIR/webview.container"
-  no_webview_actions
-  printf 'PASS %s AC-02 Reader update, downgrade, reinstall and recovery with running or stopped legacy WebView\n' "$entry"
-
-  reset webview-opt-in
-  install_reader 1.2.1
-  if [[ $entry == standalone ]]; then sed -i 's/^version: "2.3"/version: "3.3"/' "$COMPOSE_FILE"; fi
-  sed -i '/^    logging:/i\    environment:\n    - KEEP_ME=value\n    - REMOTE_WEBVIEW_URL=old' "$COMPOSE_FILE"
-  cp "$READER_ENV" "$STATE_DIR/reader.env.expected"
-  echo sha256:reader-next:1.2.1-moved >"$STATE_DIR/reader-next:1.2.1.tag"
-  clear_calls
-  run_ok $'8\n2\n\n'
-  expect has 'latest 1432433gg/webview-next' "$calls"
-  expect has 'REMOTE_WEBVIEW_URL=http://webview:8050' "$COMPOSE_FILE"
-  expect has 'KEEP_ME=value' "$COMPOSE_FILE"
-  reject has 'REMOTE_WEBVIEW_URL=old' "$COMPOSE_FILE"
-  expect has '127.0.0.1:8080:8080' "$COMPOSE_FILE"
-  expect has 'reader-data:/app/storage' "$COMPOSE_FILE"
-  expect cmp -s "$READER_ENV" "$STATE_DIR/reader.env.expected"
-  expect has "$READER_IMAGE:1.2.1 sha256:reader-next:1.2.1-default" "$STATE_DIR/reader.container"
-  expect has "$WEBVIEW_IMAGE:1.1.0" "$STATE_DIR/webview.container"
-  expect has '1.1.0' "$STATE_DIR/webview-version"
-  [[ $(sed -n '/^  webview:/,/^  reader:/p' "$COMPOSE_FILE") != *ports:* ]] || fail 'WebView has a host port'
-  data_intact
-  run_ok $'8\n1\n1.2.0'
-  cp "$STATE_DIR/reader.container" "$STATE_DIR/reader.expected"
-  clear_calls
-  run_ok $'8\n2\nv1.2.0'
-  reject has 'latest ' "$calls"
-  reject has 'compose up -d --no-deps reader' "$calls"
-  expect cmp -s "$STATE_DIR/reader.expected" "$STATE_DIR/reader.container"
-  expect has "$WEBVIEW_IMAGE:1.2.0" "$STATE_DIR/webview.container"
-  expect has '1.2.0' "$STATE_DIR/webview-version"
-  run_ok 7
-  expect grep -Eq 'WebView：.*1\.2\.0' "$STATE_DIR/menu.log"
-
-  reset first-explicit
-  install_reader 1.2.1
-  install_webview
-  expect has "$WEBVIEW_IMAGE:1.0.0" "$STATE_DIR/webview.container"
-  reject has 'latest ' "$calls"
-  rm "$STATE_DIR/webview.container"
-  run_ok $'8\n2\n1.1.0'
-  expect has "$WEBVIEW_IMAGE:1.1.0" "$STATE_DIR/webview.container"
-  [[ $(grep -c '^  webview:' "$COMPOSE_FILE") == 1 ]] || fail 'duplicated the configured service'
-  printf 'PASS %s AC-03 first install with Enter and explicit tags, private wiring, independent update and status\n' "$entry"
-
-  reset workspace-verification
-  install_reader latest
-  token_file=$STATE_DIR/webview-verification.env
-  reject test -e "$token_file"
-  install_webview
-  reject test -e "$token_file"
-  snapshot
-  echo startup >"$STATE_DIR/fail-reader"
-  run_fail $'8\n2\n1.1.0'
-  config_unchanged
-  expect has "$WEBVIEW_IMAGE:1.0.0" "$STATE_DIR/webview.container"
-  reject test -e "$token_file"
-  run_ok $'8\n2\n1.1.0'
-  expect grep -Eq '^WEBVIEW_INTERACTIVE_TOKEN=[0-9a-f]{64}$' "$token_file"
-  [[ $(stat -c %a "$token_file") == 600 ]] || fail 'workspace token permissions'
-  for service in reader webview; do
-    resolved_service "$service" "$COMPOSE_FILE" >"$STATE_DIR/$service.source"
-    expect has 'webview-verification.env' "$STATE_DIR/$service.source"
-  done
-  expect has 'reader.env' "$STATE_DIR/reader.source"
-  reject grep -qFf "$token_file" "$COMPOSE_FILE" "$STATE_DIR/menu.log" "$calls"
-  if [[ -n $validator ]]; then
-    compose config | awk '
-      NR == FNR { sub(/^[^=]+=/, ""); token = $0; next }
-      /^  [^[:space:]]+:/ { service = $1; sub(/:$/, "", service) }
-      /^      WEBVIEW_INTERACTIVE_TOKEN:/ && $2 == token { valid[service] = 1 }
-      END { exit !(valid["reader"] && valid["webview"]) }
-    ' "$token_file" - || fail 'both services must resolve the shared workspace token'
-  fi
-  cp "$token_file" "$STATE_DIR/saved-token"
-  clear_calls
-  snapshot
-  run_ok $'8\n2\n1.1.0'
-  config_unchanged
-  reject grep -q '^compose up ' "$calls"
-  run_ok 1
-  expect cmp -s "$token_file" "$STATE_DIR/saved-token"
-  [[ $(grep -c 'webview-verification.env' "$COMPOSE_FILE") == 2 ]] || fail 'unexpected verification env references'
-  data_intact
-  printf 'PASS %s workspace token migration, rollback, same-version update and Reader reinstall\n' "$entry"
-
-  reset workspace-fresh
-  install_reader latest
-  sed -i '/^    env_file:$/,+1c\    env_file: [reader.env]' "$COMPOSE_FILE"
-  run_ok $'8\n2\n1.1.0'
-  expect has 'env_file: [reader.env, webview-verification.env]' "$COMPOSE_FILE"
-  expect grep -Eq '^WEBVIEW_INTERACTIVE_TOKEN=[0-9a-f]{64}$' "$STATE_DIR/webview-verification.env"
-  printf 'PASS %s first compatible WebView install with a flow-style Reader env file\n' "$entry"
-
-  if [[ -n $validator ]]; then
-    reset workspace-override
-    install_reader latest
-    install_webview
-    sed -i '/^  webview:$/a\    environment:\n      WEBVIEW_INTERACTIVE_TOKEN: "fixture-overrides-the-shared-secret"' "$COMPOSE_FILE"
-    snapshot
-    clear_calls
-    run_fail $'8\n2\n1.1.0'
-    config_unchanged
-    expect has '未读取同一份验证密钥' "$STATE_DIR/menu.log"
-    reject test -e "$STATE_DIR/webview-verification.env"
-    no_webview_actions
-    printf 'PASS %s preserves existing containers when a Compose entry overrides the shared token\n' "$entry"
-  fi
-
-  if [[ -n $validator ]]; then
-    reset explicit-network
-    install_reader 1.2.1
-    sed -i '/^    logging:/i\    networks: [reader-lan]' "$COMPOSE_FILE"
-    printf '\nnetworks:\n  reader-lan: {}\n' >>"$COMPOSE_FILE"
-    expect compose config -q
-    install_webview
-    compose config | tr -d '\r' >"$STATE_DIR/resolved.yaml"
-    expect has '    networks: [reader-lan]' "$COMPOSE_FILE"
-    for service in reader webview; do
-      resolved_service "$service" "$STATE_DIR/resolved.yaml" >"$STATE_DIR/$service.resolved"
-      expect has '      reader-lan:' "$STATE_DIR/$service.resolved"
-    done
-    reject has '    ports:' "$STATE_DIR/webview.resolved"
-    expect has '1.0.0' "$STATE_DIR/webview-version"
-
-    reset network-settings
-    install_reader 1.2.1
-    sed -i '/^    logging:/i\    networks:\n      reader-lan:\n        aliases: [reader-custom]' "$COMPOSE_FILE"
-    printf '\nnetworks:\n  reader-lan: {}\n' >>"$COMPOSE_FILE"
-    expect compose config -q
-    install_webview
-    compose config | tr -d '\r' >"$STATE_DIR/resolved.yaml"
-    resolved_service reader "$STATE_DIR/resolved.yaml" >"$STATE_DIR/reader.resolved"
-    expect has 'reader-custom' "$STATE_DIR/reader.resolved"
-    expect has '1.0.0' "$STATE_DIR/webview-version"
-
-    reset flow-environment
-    install_reader 1.2.1
-    sed -i '/^    logging:/i\    environment: { TZ: Asia/Shanghai, NOTE: "keep, including comma", REMOTE_WEBVIEW_URL: old }' "$COMPOSE_FILE"
-    expect compose config -q
-    install_webview
-    compose config | tr -d '\r' >"$STATE_DIR/resolved.yaml"
-    resolved_service reader "$STATE_DIR/resolved.yaml" >"$STATE_DIR/reader.resolved"
-    expect has 'TZ: Asia/Shanghai' "$STATE_DIR/reader.resolved"
-    expect has 'NOTE: keep, including comma' "$STATE_DIR/reader.resolved"
-    expect has 'REMOTE_WEBVIEW_URL: http://webview:8050' "$STATE_DIR/reader.resolved"
-    expect has '1.0.0' "$STATE_DIR/webview-version"
-
-    for form in multiline-map anchored-map flow-sequence multiline-sequence; do
-      reset "$form"
-      install_reader 1.2.1
-      case "$form" in
-        multiline-map)
-          sed -i '/^    logging:/i\    environment: { TZ: Asia/Shanghai,\n      NOTE: keep }' "$COMPOSE_FILE"
-          ;;
-        anchored-map)
-          sed -i '/^    logging:/i\    environment: \&reader_defaults { TZ: Asia/Shanghai, NOTE: keep, REMOTE_WEBVIEW_URL: original }' "$COMPOSE_FILE"
-          sed -i '/^volumes:/i\  consumer:\n    image: example.invalid/consumer:fixture\n    environment: *reader_defaults' "$COMPOSE_FILE"
-          ;;
-        flow-sequence)
-          sed -i '/^    logging:/i\    environment: ["TZ=Asia/Shanghai", "NOTE=keep"]' "$COMPOSE_FILE"
-          ;;
-        multiline-sequence)
-          sed -i '/^    logging:/i\    environment: ["TZ=Asia/Shanghai", # list continues\n      "NOTE=keep],#value", "REMOTE_WEBVIEW_URL=original", # trailing separator\n      ]' "$COMPOSE_FILE"
-          ;;
-      esac
-      expect compose config -q
-      if [[ $form == anchored-map ]]; then
-        compose config | tr -d '\r' | resolved_service consumer /dev/stdin >"$STATE_DIR/consumer.before"
-        expect has 'REMOTE_WEBVIEW_URL: original' "$STATE_DIR/consumer.before"
-      fi
-      touch "$STATE_DIR/check-first-attach-readiness"
-      install_webview
-      compose config | tr -d '\r' >"$STATE_DIR/resolved.yaml"
-      resolved_service reader "$STATE_DIR/resolved.yaml" >"$STATE_DIR/reader.resolved"
-      resolved_service webview "$STATE_DIR/resolved.yaml" >"$STATE_DIR/webview.resolved"
-      expect has 'TZ: Asia/Shanghai' "$STATE_DIR/reader.resolved"
-      expect has 'NOTE: keep' "$STATE_DIR/reader.resolved"
-      expect has 'REMOTE_WEBVIEW_URL: http://webview:8050' "$STATE_DIR/reader.resolved"
-      if [[ $form == anchored-map ]]; then
-        resolved_service consumer "$STATE_DIR/resolved.yaml" >"$STATE_DIR/consumer.after"
-        expect cmp -s "$STATE_DIR/consumer.before" "$STATE_DIR/consumer.after"
-      elif [[ $form == multiline-sequence ]]; then
-        expect has 'NOTE: keep],#value' "$STATE_DIR/reader.resolved"
-      fi
-      [[ $(webview_attachment_network "$COMPOSE_FILE") == 'shared default' ]] || fail 'missing shared default network'
-      reject has '    ports:' "$STATE_DIR/webview.resolved"
-      expect has 'readiness webview healthy' "$calls"
-      expect has 'readiness reader running' "$calls"
-      expect has '1.0.0' "$STATE_DIR/webview-version"
-    done
-
-    reset unshared-external
-    install_reader 1.2.1
-    sed -i '/^    logging:/i\    networks: [reader-lan]' "$COMPOSE_FILE"
-    printf '\nnetworks:\n  reader-lan:\n    external: true\n' >>"$COMPOSE_FILE"
-    expect compose config -q
-    snapshot
-    clear_calls
-    run_fail $'8\n2\n1.0.0'
-    config_unchanged
-    no_webview_actions
-    reject test -e "$STATE_DIR/webview-version"
-    printf 'PASS %s AC-03 review regressions: shared project network, network aliases, anchored and unanchored mappings, and flow sequences\n' "$entry"
-  fi
-
-  reset guard-fresh
-  fixture_mode=""
-  run_ok 8
-  expect has '请先通过菜单 1 或 2 完成安装' "$STATE_DIR/menu.log"
-  no_webview_actions
-  reset guard-ss
-  fixture_mode=ss
-  touch "$INFO_FILE"
-  run_fail $'8\n1\n1.2.1'
-  expect has '没有这一项' "$STATE_DIR/menu.log"
-  run_fail $'8\n2\n1.0.0'
-  expect has '没有这一项' "$STATE_DIR/menu.log"
-  reject grep -Eq '^pull|^compose (up|stop|rm)' "$calls"
-  reject test -e "$COMPOSE_FILE"
-  run_ok 7
-  expect has 'Shadowsocks 2022' "$STATE_DIR/menu.log"
-  reject has 'WebView：' "$STATE_DIR/menu.log"
-  reset guard-reader
-  install_reader 1.2.0
-  snapshot
-  run_fail $'8\n2\n1.0.0'
-  expect has 'Reader 管理（菜单 8）中的选项 1' "$STATE_DIR/menu.log"
-  config_unchanged
-  no_webview_actions
-  printf 'PASS %s AC-04 fresh host, Shadowsocks, incompatible Reader guards\n' "$entry"
-
-  reset first-failure
-  install_reader 1.2.1
-  snapshot
-  cp "$STATE_DIR/reader.container" "$STATE_DIR/reader.expected"
-  printf 'stale\n' >"$STATE_DIR/webview-version"
-  run_fail $'8\n2\ninvalid:tag'
-  config_unchanged
-  run_fail $'8\n2\nmissing'
-  config_unchanged
+  reset webview
+  run_ok $'3\nexample.invalid\n443'
+  requests
+  [[ ! -e $WEBVIEW_DIR ]] || fail 'unexpected WebView'
+  printf 'persistent data\n' >"$STATE_DIR/reader-data"
+  echo 'CUSTOM=kept' >>"$READER_ENV"
+  cp "$COMPOSE_FILE" "$root/before"
+  SCRIPT_DIR=$root/download-only
   for failure in startup unhealthy; do
     echo "$failure" >"$STATE_DIR/fail-webview"
-    run_fail $'8\n2\n1.0.0'
-    config_unchanged
-    expect cmp -s "$STATE_DIR/reader.expected" "$STATE_DIR/reader.container"
-    reject test -e "$STATE_DIR/webview.container"
-    reject test -e "$STATE_DIR/webview-seccomp.json"
-    expect has 'stale' "$STATE_DIR/webview-version"
+    run_fail $'4\n6\n1.1.0'
+    cmp "$COMPOSE_FILE" "$root/before"
+    [[ ! -e $VERSION_FILE && ! -e $PROFILE_FILE && ! -e $TOKEN_FILE && ! -e $STATE_DIR/webview.container ]] || fail "$failure cleanup"
+    has '已恢复原部署' "$root/output" || fail 'first rollback'
+    echo "PASS $entry first attach rollback $failure"
   done
-  echo startup >"$STATE_DIR/fail-reader"
-  clear_calls
-  run_fail $'8\n2\n1.0.0'
-  config_unchanged
-  expect has "$READER_IMAGE:1.2.1 sha256:reader-next:1.2.1-default true running 3" "$STATE_DIR/reader.container"
-  reject test -e "$STATE_DIR/webview.container"
-  expect has 'stale' "$STATE_DIR/webview-version"
-  data_intact
-  install_webview
-  snapshot
-  for running in true false; do
-    if [[ $running == false ]]; then sed -i 's/ true healthy / false exited /' "$STATE_DIR/webview.container"; fi
-    clear_calls
-    echo unhealthy >"$STATE_DIR/fail-webview"
-    run_fail $'8\n2\n1.1.0'
-    config_unchanged
-    expect has "$WEBVIEW_IMAGE:1.0.0 sha256:webview-next:1.0.0-default $running" "$STATE_DIR/webview.container"
-    expect has '1.0.0' "$STATE_DIR/webview-version"
-    reject has 'compose up -d --no-deps reader' "$calls"
+  run_ok $'4\n6\n'
+  requests webview/docker-compose.webview.yaml webview/webview-seccomp.json
+  grep -Eq '^WEBVIEW_INTERACTIVE_TOKEN=[0-9a-f]{64}$' "$TOKEN_FILE"
+  [[ $(grep -Fc '../webview/verification.env' "$COMPOSE_FILE") == 2 ]]
+  [[ $(<"$VERSION_FILE") == 1.1.0 ]]
+  cmp "$PROFILE_FILE" "$repo/webview/webview-seccomp.json"
+  cp "$TOKEN_FILE" "$root/token"
+  cp "$COMPOSE_FILE" "$root/before"
+  cp "$STATE_DIR/reader.container" "$root/reader"
+  for failure in startup unhealthy; do
+    echo "$failure" >"$STATE_DIR/fail-webview"
+    run_fail $'4\n6\n1.1.2'
+    cmp "$COMPOSE_FILE" "$root/before"
+    cmp "$TOKEN_FILE" "$root/token"
+    cmp "$STATE_DIR/reader.container" "$root/reader"
+    has 'webview-next:1.1.0 sha256:webview-next:1.1.0-default true healthy' "$STATE_DIR/webview.container"
+    [[ $(<"$VERSION_FILE") == 1.1.0 ]]
+    echo "PASS $entry update rollback $failure"
   done
-  data_intact
-  printf 'PASS %s AC-05 invalid/missing tag, first-install startup and health failures, Reader rollback, running and stopped WebView rollback\n' "$entry"
-
-  reset config-validation
-  install_reader 1.2.1
-  install_webview
-  expect cmp -s "$repo/docker/webview-seccomp.json" "$STATE_DIR/webview-seccomp.json"
-  expect has '8.  Reader 管理' "$repo/README.md"
-  expect has '1. 更新 / 指定版本 Reader' "$repo/README.md"
-  expect has '2. 安装 / 更新 / 指定版本 WebView' "$repo/README.md"
-  reject grep -Eq '^15\.' "$repo/README.md"
-  snapshot
-  clear_calls
-  run_ok $'8\n0\n7'
-  [[ $(grep -c '8\..*Reader 管理' "$STATE_DIR/menu.log") == 2 ]] || fail 'did not return to main menu'
-  expect has '更新 / 指定版本 Reader' "$STATE_DIR/menu.log"
-  expect has '安装 / 更新 / 指定版本 WebView' "$STATE_DIR/menu.log"
-  expect has '返回主菜单' "$STATE_DIR/menu.log"
-  expect has 'WebView：' "$STATE_DIR/menu.log"
-  run_ok $'8\ninvalid'
-  expect has '请输入正确的数字' "$STATE_DIR/menu.log"
-  run_ok 8
-  reject has '请输入正确的数字' "$STATE_DIR/menu.log"
-  run_ok 15
-  expect has '请输入正确的数字' "$STATE_DIR/menu.log"
-  sed -E $'s/\033\\[[0-9;]*m//g' "$STATE_DIR/menu.log" |
-    grep -E '^[0-9]+\.' >"$STATE_DIR/menu.rows"
-  awk '/^Reader 管理（8）$/ { exit } /^[0-9]+\./ { print }' "$repo/README.md" >"$STATE_DIR/readme.rows"
-  expect cmp -s "$STATE_DIR/menu.rows" "$STATE_DIR/readme.rows"
-  [[ $(cut -d. -f1 "$STATE_DIR/menu.rows") == "$(seq 1 14; echo 0)" ]] || fail 'unexpected main menu numbering'
-  (menu <<<0 >"$STATE_DIR/menu.log" 2>&1; exit 99) || fail 'main menu 0 did not exit'
-  reject test -s "$calls"
-
-  (
-    update_reader() { echo reader >>"$calls"; }
-    update_webview() { echo webview >>"$calls"; }
-    update_mihomo() { echo mihomo >>"$calls"; }
-    update_caddy() { echo caddy >>"$calls"; }
-    update_docker() { echo docker >>"$calls"; }
-    reissue_cert() { echo certificate >>"$calls"; }
-    update_kernel() { echo kernel >>"$calls"; }
-    install_bbr() { echo bbr >>"$calls"; }
-
-    run_ok $'8\n1'
-    run_ok $'8\n2'
-    for number in 9 10 11 12 13 14; do run_ok "$number"; done
-    [[ $(cat "$calls") == $'reader\nwebview\nmihomo\ncaddy\ndocker\ncertificate\nkernel\nbbr' ]] ||
-      fail 'menu routed to the wrong actions'
-    clear_calls
-    fixture_mode=""
-    for number in 8 9 10 11 12; do
-      run_ok "$number"
-      expect has '请先通过菜单 1 或 2 完成安装' "$STATE_DIR/menu.log"
-    done
-    reject test -s "$calls"
-    run_ok 13
-    run_ok 14
-    [[ $(cat "$calls") == $'kernel\nbbr' ]] || fail 'host action was blocked by install mode'
-  ) || fail 'shifted menu dispatch check failed'
-
-  (
-    clear_calls
-    # Run the original handlers for guard checks with host operations intercepted.
-    apt_update() { echo 'unexpected apt update' >>"$calls"; return 1; }
-    rm() { echo 'unexpected file removal' >>"$calls"; return 1; }
-    systemctl() { echo 'unexpected service change' >>"$calls"; return 1; }
-    use_archive_sources() { echo 'unexpected package source change' >>"$calls"; return 1; }
-    install_caddy() { echo 'unexpected Caddy install' >>"$calls"; return 1; }
-    install_mihomo() { echo "mihomo version $1" >>"$calls"; }
-    check_mihomo_config() { return 1; }
-    MIHOMO_CONF="$STATE_DIR/mihomo.yaml"
-    touch "$MIHOMO_CONF"
-    fixture_mode=ss
-    run_fail $'9\n1.2.3'
-    expect has 'mihomo version 1.2.3' "$calls"
-    expect has '再选一次 9' "$STATE_DIR/menu.log"
-    clear_calls
-    run_fail 10
-    expect has '没有这一项' "$STATE_DIR/menu.log"
-    run_fail 11
-    expect has '没有这一项' "$STATE_DIR/menu.log"
-    run_fail 12
-    expect has '没有这一项' "$STATE_DIR/menu.log"
-    fixture_os=ubuntu
-    run_fail 13
-    expect grep -Eq '13\..*更新 Linux 内核（仅 Debian）' "$STATE_DIR/menu.log"
-    expect has '更新 Linux 内核仅支持 Debian' "$STATE_DIR/menu.log"
-    reject test -s "$calls"
-  ) || fail 'shifted menu guard check failed'
-  config_unchanged
-  printf 'PASS %s AC-06 menu labels, navigation, shifted dispatch and guards, and Compose validation by %s\n' "$entry" "${validator:-fixture}"
-
-  reset webview-status
-  install_reader 1.2.1
-  run_ok 7
-  reject has 'WebView：' "$STATE_DIR/menu.log"
-  echo stale >"$STATE_DIR/webview-version"
-  run_ok 7
-  reject has 'WebView：' "$STATE_DIR/menu.log"
-  install_webview
-  echo stale >"$STATE_DIR/webview-version"
-  run_ok 7
-  expect grep -Eq 'WebView：.*运行中.*1\.0\.0' "$STATE_DIR/menu.log"
   sed -i 's/ true healthy / false exited /' "$STATE_DIR/webview.container"
-  run_ok 7
-  expect grep -Eq 'WebView：.*exited.*1\.0\.0' "$STATE_DIR/menu.log"
-  rm "$STATE_DIR/webview.container"
-  run_ok 7
-  reject has 'WebView：' "$STATE_DIR/menu.log"
-  fixture_mode=ss
-  run_ok 7
-  expect has 'Shadowsocks 2022' "$STATE_DIR/menu.log"
-  reject has 'WebView：' "$STATE_DIR/menu.log"
-  printf 'PASS %s AC-07 running and stopped WebView, absent container with stale state, and Shadowsocks status\n' "$entry"
+  echo startup >"$STATE_DIR/fail-webview"
+  run_fail $'4\n6\n1.1.2'
+  has '1.1.0-default false exited' "$STATE_DIR/webview.container"
+  run_ok $'4\n6\nv1.1.2'
+  requests webview/docker-compose.webview.yaml webview/webview-seccomp.json
+  [[ $(<"$VERSION_FILE") == 1.1.2 ]]
+  cmp "$TOKEN_FILE" "$root/token"
+  run_ok $'4\n5\n1.2.1'
+  requests webview/docker-compose.webview.yaml
+  missing=caddy/caddy.json
+  cp "$COMPOSE_FILE" "$root/before"
+  run_fail 3
+  has '已恢复原 Reader 部署' "$root/output"
+  cmp "$COMPOSE_FILE" "$root/before"
+  missing=""
+  run_ok 3
+  cmp "$TOKEN_FILE" "$root/token"
+  has 'CUSTOM=kept' "$READER_ENV"
+  has 'persistent data' "$STATE_DIR/reader-data"
+  has 'reader-next:1.2.1' "$COMPOSE_FILE"
+  has 'webview-next:1.1.2' "$COMPOSE_FILE"
+  run_ok 5
+  has 'WebView：' "$root/output"
+  if [[ $(uname -s) == Linux ]]; then
+    stat -c '%a %n' "$STATE_DIR" "$INFO_FILE" "$TOKEN_FILE"
+    [[ $(stat -c %a "$STATE_DIR") == 700 && $(stat -c %a "$INFO_FILE") == 600 && $(stat -c %a "$TOKEN_FILE") == 600 ]]
+  fi
+  echo "PASS $entry WebView token, version, data, Reader reinstall and stopped service recovery"
+  SCRIPT_DIR=$repo
 done

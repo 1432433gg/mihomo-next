@@ -7,7 +7,7 @@ listeners:
     type: shadowsocks
     listen: 0.0.0.0
     port: {{PORT}}
-    cipher: 2022-blake3-aes-128-gcm
+    cipher: {{SS_CIPHER}}
     password: "{{SS_PASSWORD}}"
     udp: true
 

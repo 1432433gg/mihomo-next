@@ -2,13 +2,14 @@ services:
   reader:
     image: ghcr.io/1432433gg/reader-next:{{READER_VERSION}}
     container_name: reader-next
-    restart: always
+    restart: unless-stopped
     ports:
-      - 127.0.0.1:8080:8080
+      - 127.0.0.1:{{READER_PORT}}:{{READER_PORT}}
     volumes:
       - reader-data:/app/storage
     env_file:
       - reader.env
+      - ../webview/verification.env
     logging:
       driver: none
     environment:
@@ -20,10 +21,14 @@ services:
   webview:
     image: ghcr.io/1432433gg/webview-next:{{WEBVIEW_VERSION}}
     restart: unless-stopped
+    env_file:
+      - ../webview/verification.env
+    logging:
+      driver: none
     init: true
     shm_size: 256m
     security_opt:
-      - seccomp=./webview-seccomp.json
+      - seccomp=../webview/webview-seccomp.json
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8050/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
       interval: 5s
