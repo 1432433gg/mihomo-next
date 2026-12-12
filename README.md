@@ -12,19 +12,6 @@ wget -N https://raw.githubusercontent.com/1432433gg/mihomo-next/main/install.sh 
 
 这条命令下载 `main` 分支上已发布的脚本。缺少 wget 时，先执行 `apt update && apt install -y wget`。测试候选版本时，请在对应版本的完整仓库目录中运行 `bash install.sh`。脚本优先使用本地模板，缺少时才从 `main` 按需下载，每次操作中每个模板最多下载一次。
 
-### 从 1.2.0 升级
-
-单独下载的 **1.2.0** 脚本仍用主菜单 `0` 升级。替换完成后脚本会重新启动一次。看到 **1.2.1** 后，主菜单 `0` 改为退出，以后请用 `9` 升级。克隆的仓库请使用 Git 更新。升级保留 `deployment.conf` 和现有配置。
-
-新安装会自动安装所需依赖。已有 1.2.0 部署在使用 Mihomo 配置比对、同步或管理功能前，请用系统软件源补齐依赖。
-
-```bash
-apt-get update
-apt-get install -y python3-yaml python3-cryptography iproute2
-```
-
-仅打开菜单不会安装软件。请确保系统的 `python3` 能导入 `yaml` 和 `cryptography`，且能使用 `ss` 和 `systemctl`。缺少依赖时，脚本无法确认配置一致，会显示变更提示并拒绝同步。
-
 ## 选择部署方式
 
 | 主菜单 | 安装内容 | 访问方式 |
@@ -87,6 +74,6 @@ Reader 数据保存在项目数据卷中。修改 Reader 设置请编辑 `reader
 
 ## 验证
 
-独立脚本升级测试需要包含提交历史的 Git 仓库。先运行 `bash -n install.sh`，再用 Bash 运行 `tests/` 下的各个 `.sh` 测试脚本。连接测试需要上述 Python 依赖。`tests/connection-live.sh` 默认跳过，只在一次性 Linux 测试机的独立网络命名空间中以 `VERIFY_LOCAL_SERVICE=1` 启用，需要 systemd、Mihomo、Caddy、jq 和 OpenSSL。模拟安装和容器故障的测试使用临时目录。
+独立脚本升级测试需要包含提交历史的 Git 仓库。先运行 `bash -n install.sh`，再用 Bash 运行 `tests/` 下的各个 `.sh` 测试脚本。`tests/connection-live.sh` 默认跳过，只在一次性 Linux 测试机的独立网络命名空间中以 `VERIFY_LOCAL_SERVICE=1` 启用，需要 systemd、Mihomo、Caddy、jq 和 OpenSSL。模拟安装和容器故障的测试使用临时目录。
 
 运行 `VALIDATE_LIVE_TOOLS=1 bash tests/templates.sh` 可启用实际配置校验。请确保能从 PATH 调用 Mihomo、Caddy 和 Docker Compose。
