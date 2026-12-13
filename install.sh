@@ -557,54 +557,125 @@ mihomo_current_version() {
   "$MIHOMO_BIN" -v 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n1
 }
 
-# 安装或更新到指定版本（不传就是最新版）；有变化时 CHANGED=1
-install_mihomo() {
-  local version=${1:-} current tmp file
-  CHANGED=0
+binary_version() {
+  if [[ $1 == mihomo ]]; then
+    "$2" -v 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n1
+  else
+    "$2" version 2>/dev/null | grep -oE '^v[0-9]+\.[0-9]+\.[0-9]+'
+  fi
+}
+
+binary_arch() {
+  local header
+  header=$(od -An -v -tx1 -N20 "$1" | tr -d '[:space:]') || return 1
+  case "$ARCH:$header" in
+    amd64:7f454c460201????????????????????????3e00|arm64:7f454c460201????????????????????????b700) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+download_binary() {
+  local name=$1 version=$2 tmp=$3 url file digest
+  if [[ $name == mihomo ]]; then
+    file="mihomo-linux-${MIHOMO_ARCH}-${version}.gz"
+    url="https://github.com/$MIHOMO_REPO/releases/download/$version"
+    wget -q --show-progress --timeout=30 --tries=2 -O "$tmp/archive" "$url/$file" &&
+      gzip -dc "$tmp/archive" >"$tmp/mihomo" || return 1
+  else
+    file="caddy_${version#v}_linux_${ARCH}.tar.gz"
+    url="https://github.com/$CADDY_REPO/releases/download/$version"
+    wget -q --show-progress --timeout=30 --tries=2 -O "$tmp/archive" "$url/$file" &&
+      wget -q --timeout=30 --tries=2 -O "$tmp/sums" "$url/caddy_${version#v}_checksums.txt" || return 1
+    digest=$(awk -v f="$file" '$2 == f {print $1}' "$tmp/sums")
+    [[ -n $digest && $digest == "$(sha512sum "$tmp/archive" | awk '{print $1}')" ]] ||
+      { print_error "Caddy 文件校验失败"; return 1; }
+    tar -xOzf "$tmp/archive" caddy >"$tmp/caddy" || return 1
+  fi
+  binary_arch "$tmp/$name" && chmod 755 "$tmp/$name" &&
+    [[ $(binary_version "$name" "$tmp/$name") == "$version" ]]
+}
+
+# Stage on the destination filesystem. A failed preflight cannot enter recovery.
+install_binary() (
+  local name=$1 version=${2:-} operation=${3:-install} current repo dest config tmp active=0
+  if [[ $name == mihomo ]]; then
+    repo=$MIHOMO_REPO dest=$MIHOMO_BIN config=$MIHOMO_CONF
+    current=$(mihomo_current_version) || current=""
+  else
+    repo=$CADDY_REPO dest=$CADDY_BIN config=$CADDY_CONF
+    current=$(caddy_current_version) || current=""
+  fi
   if [[ -z $version ]]; then
-    print_info "获取 Mihomo 最新版本"
-    version=$(github_latest_tag "$MIHOMO_REPO") || {
+    version=$(github_latest_tag "$repo") || {
       print_error "无法访问 GitHub API，可以手动指定版本号"
       return 1
     }
+    if [[ -n $current && $current == "v${version#v}" ]]; then
+      print_ok "$name 已是 $current"
+      return 0
+    fi
   fi
+  [[ $version =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || { print_error "版本号无效"; return 1; }
   version="v${version#v}"
-  current=$(mihomo_current_version)
-  if [[ $current == "$version" ]]; then
-    print_ok "Mihomo 已是 $version"
+  if [[ $operation == update ]]; then
+    [[ -f $dest && ! -L $dest && -s $config && ! -L $config ]] ||
+      { print_error "请检查已安装的程序和配置文件"; return 1; }
+  elif [[ $name == mihomo && -f $MIHOMO_BIN_DIR ]]; then
+    [[ ! -e $MIHOMO_BIN_DIR.bak ]] && mv "$MIHOMO_BIN_DIR" "$MIHOMO_BIN_DIR.bak" || return 1
+    print_warn "原程序已保存到 $MIHOMO_BIN_DIR.bak"
+  fi
+  mkdir -p "$(dirname "$dest")" || return 1
+  tmp=$(mktemp -d "$(dirname "$dest")/.install.XXXXXX") || return 1
+  trap '[[ -z $tmp ]] || rm -rf "$tmp"' EXIT
+  if [[ $operation == update ]]; then
+    cp -p "$config" "$tmp/config" && cp -p "$dest" "$tmp/old" || return 1
+  fi
+  print_info "安装 $name $version（当前：${current:-未安装}）"
+  download_binary "$name" "$version" "$tmp" ||
+    { print_error "下载或验证 $name $version 失败"; return 1; }
+  if [[ $operation != update ]]; then
+    mv -fT "$tmp/$name" "$dest"
+    return $?
+  fi
+  if [[ $name == mihomo ]]; then
+    MIHOMO_BIN="$tmp/mihomo" check_mihomo_config || return 1
+  else
+    CADDY_BIN="$tmp/caddy" check_caddy_config || return 1
+  fi
+  if systemctl is-active --quiet "$name"; then active=1; fi
+  cmp -s "$config" "$tmp/config" && cmp -s "$dest" "$tmp/old" ||
+    { print_error "安装文件或配置已变更，请重试"; return 1; }
+  mv -fT "$tmp/$name" "$dest" || return 1
+  if [[ $(binary_version "$name" "$dest") == "$version" ]] &&
+     systemctl restart "$name" && sleep 2 && systemctl is-active --quiet "$name" &&
+     service_binary_matches "$name" "$dest"; then
+    print_ok "$name $version 运行中"
     return 0
   fi
-  print_info "安装 Mihomo ${version}（当前：${current:-未安装}）"
+  print_error "$name 更新失败"
+  if mv -fT "$tmp/old" "$dest" &&
+     { if (( active )); then
+         systemctl restart "$name" && sleep 2 && systemctl is-active --quiet "$name" &&
+           service_binary_matches "$name" "$dest"
+       else
+         systemctl stop "$name" && ! systemctl is-active --quiet "$name"
+       fi; }; then
+    print_ok "已恢复原程序和服务状态"
+  else
+    print_error "自动恢复失败，请检查 $name 服务，恢复文件保存在 $tmp"
+    tmp=""
+  fi
+  return 1
+)
 
-  tmp=$(mktemp -d)
-  file="mihomo-linux-${MIHOMO_ARCH}-${version}.gz"
-  if ! wget -q --show-progress --timeout=30 --tries=2 -O "$tmp/mihomo.gz" \
-    "https://github.com/${MIHOMO_REPO}/releases/download/${version}/${file}"; then
-    rm -rf "$tmp"
-    print_error "下载失败：${file}，请检查版本号或网络"
-    return 1
-  fi
-  if ! gzip -d "$tmp/mihomo.gz" || ! chmod +x "$tmp/mihomo" || ! "$tmp/mihomo" -v >/dev/null 2>&1; then
-    rm -rf "$tmp"
-    print_error "下载的文件无法运行"
-    return 1
-  fi
-
-  # 别的安装方式可能把 /usr/local/bin/mihomo 装成了文件
-  if [[ -f $MIHOMO_BIN_DIR ]]; then
-    mv "$MIHOMO_BIN_DIR" "${MIHOMO_BIN_DIR}.bak"
-    print_warn "已把原来的 $MIHOMO_BIN_DIR 改名为 ${MIHOMO_BIN_DIR}.bak"
-  fi
-  mkdir -p "$MIHOMO_BIN_DIR"
-  if ! install -m 755 -o root -g root "$tmp/mihomo" "$MIHOMO_BIN"; then
-    rm -rf "$tmp"
-    print_error "Mihomo 二进制文件安装失败"
-    return 1
-  fi
-  rm -rf "$tmp"
-  CHANGED=1
-  print_ok "Mihomo $version 安装完成"
+service_binary_matches() {
+  local pid
+  pid=$(systemctl show -p MainPID --value "$1") &&
+    [[ $pid =~ ^[1-9][0-9]+$ && /proc/$pid/exe -ef $2 ]]
 }
+
+install_mihomo() { install_binary mihomo "${1:-}" "${2:-install}"; }
+install_caddy() { install_binary caddy "${1:-}" "${2:-install}"; }
 
 write_mihomo_service() {
   render_template mihomo/mihomo.service "$MIHOMO_SERVICE" || return 1
@@ -644,7 +715,6 @@ write_mihomo_config() {
 check_mihomo_config() {
   local out
   if ! out=$("$MIHOMO_BIN" -t -d "$MIHOMO_CONF_DIR" 2>&1); then
-    echo "$out" | tail -n 5
     print_error "Mihomo 配置检查未通过"
     return 1
   fi
@@ -694,63 +764,72 @@ docker_system_name() {
   fi
 }
 
-# 安装或更新到指定版本（不传就是最新版），下载后校验 SHA-512；有变化时 CHANGED=1
-install_caddy() {
-  local version=${1:-} package_mode=${2:-} current tmp num file sums base expected actual
-  CHANGED=0
-  if [[ -z $version ]]; then
-    print_info "获取 Caddy 最新版本"
-    version=$(github_latest_tag "$CADDY_REPO") || {
-      print_error "无法访问 GitHub API，可以手动指定版本号"
-      return 1
-    }
-  fi
-  version="v${version#v}"
-  current=$(caddy_current_version)
-  if [[ $current == "$version" ]]; then
-    print_ok "Caddy 已是 $version"
-    return 0
-  fi
-  print_info "安装 Caddy ${version}（当前：${current:-未安装}）"
+# Preserve the user's Caddy document. Replace only uniquely identified
+# strings, then verify the complete JSON object against the expected edit.
+edit_caddy_port() {
+  python3 -IB - "$CADDY_CONF" "$INFO_FILE" "$READER_PUBLIC_PORT" "$CADDY_TLS_PORT" "$1" <<'PY'
+import json, os, re, stat, sys, tempfile
+from pathlib import Path
 
-  num=${version#v}
-  file="caddy_${num}_linux_${ARCH}.tar.gz"
-  sums="caddy_${num}_checksums.txt"
-  base="https://github.com/${CADDY_REPO}/releases/download/${version}"
-  tmp=$(mktemp -d)
-  if ! wget -q --show-progress --timeout=30 --tries=2 -O "$tmp/$file" "$base/$file" ||
-    ! wget -q --timeout=30 --tries=2 -O "$tmp/$sums" "$base/$sums"; then
-    rm -rf "$tmp"
-    print_error "下载失败：${file}，请检查版本号或网络"
-    return 1
-  fi
-  expected=$(awk -v f="$file" '$2 == f {print $1}' "$tmp/$sums")
-  actual=$(sha512sum "$tmp/$file" | awk '{print $1}')
-  if [[ -z $expected || $expected != "$actual" ]]; then
-    rm -rf "$tmp"
-    print_error "Caddy 文件校验失败"
-    return 1
-  fi
-  if ! tar -xzf "$tmp/$file" -C "$tmp" caddy || ! "$tmp/caddy" version >/dev/null 2>&1; then
-    rm -rf "$tmp"
-    print_error "下载的文件无法运行"
-    return 1
-  fi
+path, record = map(Path, sys.argv[1:3])
+port, fallback, action = sys.argv[3:]
+def unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError()
+    return obj
 
-  # 之前用 apt 装过 Caddy 的话先卸掉，免得以后 apt 升级把这里的版本覆盖
-  if [[ $package_mode != preserve-package ]] && dpkg -s caddy >/dev/null 2>&1; then
-    systemctl stop caddy >/dev/null 2>&1
-    DEBIAN_FRONTEND=noninteractive apt-get -y -qq remove caddy >/dev/null 2>&1
-    print_warn "已卸载 apt 安装的 Caddy"
-  fi
-  if ! install -m 755 -o root -g root "$tmp/caddy" "$CADDY_BIN"; then
-    rm -rf "$tmp"
-    print_error "Caddy 二进制文件安装失败"
-    return 1
-  fi
-  rm -rf "$tmp"
-  CHANGED=1
-  print_ok "Caddy $version 安装完成"
+def location(p):
+    return "https://{http.request.host}" + ("" if p == "443" else ":" + p) + "{http.request.uri}"
+
+def edit():
+    info = record.read_bytes()
+    saved = dict(line.split("=", 1) for line in info.decode().splitlines())
+    old = saved["READER_PUBLIC_PORT"]
+    vless = saved["PROXY"] == "vless"
+    original = path.read_bytes()
+    text = original.decode()
+    expected = json.loads(text, object_pairs_hook=unique)
+    servers = expected["apps"]["http"]["servers"]
+    reader = servers["reader"]
+    listen = reader["listen"]
+    if listen != ["127.0.0.1:" + fallback if vless else ":" + old]:
+        raise ValueError()
+    if reader["routes"][0]["match"][0]["host"] != [saved["DOMAIN"]]:
+        raise ValueError()
+    target = servers["redirect"]["routes"][0]["handle"][0]["headers"]["Location"]
+    if target != [location(old)]:
+        raise ValueError()
+    if action == "check" or port == old:
+        return
+    changes = {location(old): location(port)}
+    target[0] = location(port)
+    if not vless:
+        changes[":" + old] = ":" + port
+        listen[0] = ":" + port
+    def substitute(match):
+        value = json.loads(match.group())
+        return json.dumps(changes[value]) if value in changes else match.group()
+    edited = re.sub(r'"(?:[^"\\]|\\.)*"', substitute, text)
+    if json.loads(edited, object_pairs_hook=unique) != expected:
+        raise ValueError()
+    meta = path.lstat()
+    if not stat.S_ISREG(meta.st_mode):
+        raise ValueError()
+    with tempfile.TemporaryDirectory(dir=str(path.parent)) as directory:
+        tmp = Path(directory) / "caddy.json"
+        tmp.write_bytes(edited.encode())
+        os.chown(str(tmp), meta.st_uid, meta.st_gid)
+        os.chmod(str(tmp), stat.S_IMODE(meta.st_mode))
+        if path.read_bytes() != original or record.read_bytes() != info:
+            raise ValueError()
+        os.replace(str(tmp), str(path))
+
+try:
+    edit()
+except Exception:
+    sys.exit("请检查 Caddy 监听和跳转配置")
+PY
 }
 
 write_caddy_service() {
@@ -769,7 +848,6 @@ write_caddy_config() {
 check_caddy_config() {
   local out
   if ! out=$(XDG_DATA_HOME=$CADDY_XDG XDG_CONFIG_HOME=$CADDY_XDG "$CADDY_BIN" validate --config "$CADDY_CONF" 2>&1); then
-    echo "$out" | tail -n 5
     print_error "Caddy 配置检查未通过"
     return 1
   fi
@@ -1068,36 +1146,46 @@ deploy_reader() (
 # Snapshot only the units this action owns. A second deployment must not
 # restart or replace the service belonging to the first deployment.
 configure_ingress() {
-  local component=$1 operation=$2 version=$3
-  if [[ $component != reader && $component != caddy ]]; then
-    if [[ $operation != config ]]; then
-      install_mihomo "$version" || return 1
-      if [[ $operation == install || ! -f $MIHOMO_SERVICE ]]; then
-        write_mihomo_service || return 1
+  local component=$1 operation=$2
+  if [[ $component != reader ]]; then
+    if [[ $operation == install ]]; then
+      install_mihomo && write_mihomo_service || return 1
+      if [[ $component == vless && -z $PRIVATE_KEY ]]; then
+        generate_keys || { print_error "生成 Reality 密钥失败"; return 1; }
       fi
-    fi
-    if [[ $component == vless && -z $PRIVATE_KEY ]]; then
-      generate_keys || { print_error "生成 Reality 密钥失败"; return 1; }
-    fi
-    if [[ $operation == install || ( $operation == update && ! -f $MIHOMO_CONF ) ]]; then
       write_mihomo_config || return 1
     fi
     restart_mihomo || return 1
   fi
-  if [[ $component != ss && $component != mihomo ]]; then
-    if [[ $operation != config ]]; then
-      install_caddy "$version" preserve-package || return 1
-      if [[ $operation == install || ! -f $CADDY_SERVICE ]]; then
-        write_caddy_service || return 1
-      fi
+  if [[ $component == reader || $component == vless ]]; then
+    if [[ $operation == install ]]; then
+      install_caddy && write_caddy_service || return 1
+      if ! saved_reader; then write_caddy_config || return 1; fi
+    else
+      edit_caddy_port apply || return 1
     fi
-    write_caddy_config && restart_caddy || return 1
+    restart_caddy || return 1
   fi
-  [[ $operation == update ]] || save_info
+  save_info
+}
+
+saved_reader() {
+  [[ -f $INFO_FILE ]] && grep -Eq '^READER_PUBLIC_PORT=[0-9]+$' "$INFO_FILE"
 }
 
 apply_ingress() (
   local component=$1 operation=$2 version=${3:-} snapshot file service i restored=1
+  if [[ $operation == update ]]; then
+    case $component in
+      mihomo) install_mihomo "$version" update ;;
+      caddy) install_caddy "$version" update ;;
+      *) return 1 ;;
+    esac
+    return $?
+  fi
+  if [[ $component == reader || $component == vless ]] && saved_reader; then
+    edit_caddy_port check || return 1
+  fi
   local -a files=() services=()
   if [[ $component != reader && $component != caddy ]]; then
     check_saved_proxy || return 1
@@ -1235,7 +1323,10 @@ install_deployment() {
 
   mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR" || return 1
   if (( initial || reinstall )); then install_deps || return 1; fi
-  if (( reinstall )) && [[ $requested == vless ]]; then check_saved_proxy || return 1; fi
+  if (( reinstall )); then
+    if [[ $requested != reader ]]; then check_saved_proxy || return 1; fi
+    if [[ $requested != ss ]]; then edit_caddy_port check || return 1; fi
+  fi
   if [[ $requested != ss ]]; then domain_check || return 1; fi
   if (( initial )); then disable_firewall; fi
   if (( initial || reinstall )); then configure_chrony || return 1; fi
@@ -1613,7 +1704,42 @@ docker_package_version() {
   [[ -n $best ]] && echo "$best"
 }
 
-# ─── 11. 更新 / 指定版本 Docker ───
+docker_ready() {
+  local i
+  for ((i=0; i<30; i++)); do
+    docker info >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  return 1
+}
+
+snapshot_containers() {
+  local ids id status
+  ids=$(docker ps -aq --no-trunc) || return 1
+  for id in $ids; do
+    status=$(docker inspect -f '{{.State.Running}}' "$id") || return 1
+    [[ $status == true || $status == false ]] || return 1
+    printf '%s %s\n' "$id" "$status"
+  done
+}
+
+restore_containers() {
+  local manifest=$1 id prior current action failed=0
+  docker_ready || { print_error "Docker 未就绪"; return 1; }
+  while read -r id prior; do
+    current=$(docker inspect -f '{{.State.Running}}' "$id") || current=""
+    [[ $current != "$prior" ]] || continue
+    if [[ $prior == true ]]; then action=start; else action=stop; fi
+    if [[ -z $current ]] || ! docker "$action" "$id" >/dev/null ||
+       [[ $(docker inspect -f '{{.State.Running}}' "$id") != "$prior" ]]; then
+      print_error "容器 $id 未恢复到更新前的状态"
+      failed=1
+    fi
+  done <"$manifest"
+  return "$failed"
+}
+
+# ─── 更新 / 指定版本 Docker ───
 update_docker() {
   local pkgs=() apt_options=(--only-upgrade --no-remove) p old new package source requested version installed
   if ! command -v docker >/dev/null 2>&1; then
@@ -1653,56 +1779,62 @@ update_docker() {
       fi
       pkgs+=("docker-ce-cli=$version")
     fi
-    # 已明确输入版本号时，允许将这组已安装的软件包切换到较旧版本。
+    local downgrade=0 reinstall=0
     for p in "${pkgs[@]}"; do
-      installed=$(dpkg-query -W -f='${Version}' "${p%%=*}" 2>/dev/null) || return 1
-      if dpkg --compare-versions "$version" lt "$installed"; then
-        apt_options+=(--allow-downgrades)
-        break
-      fi
+      installed=$(dpkg-query -W -f='${Version}' "${p%%=*}") || return 1
+      if dpkg --compare-versions "$version" lt "$installed"; then downgrade=1; fi
+      if [[ $version == "$installed" ]]; then reinstall=1; fi
     done
+    if (( downgrade )); then apt_options+=(--allow-downgrades); fi
+    if (( reinstall )); then apt_options+=(--reinstall); fi
   else
     for p in docker.io docker-compose-v2 docker-compose docker-ce docker-ce-cli containerd.io docker-compose-plugin; do
-      [[ $(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null) == installed ]] && pkgs+=("$p")
+      [[ $(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null) == installed ]] || continue
+      installed=$(dpkg-query -W -f='${Version}' "$p") || return 1
+      version=$(LC_ALL=C apt-cache policy "$p" | awk '$1=="Candidate:" {print $2}') || return 1
+      [[ -n $version && $version != "(none)" ]] || { print_error "无法确定 $p 的候选版本"; return 1; }
+      if dpkg --compare-versions "$version" gt "$installed"; then pkgs+=("$p=$version"); fi
     done
+    if (( ! ${#pkgs[@]} )); then
+      print_ok "Docker 已是${source}里的最新版 $(docker_current_version)"
+      return 0
+    fi
   fi
 
   old=$(docker_current_version)
+  local manifest failed=0
+  local args=(-o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confold
+    -y -qq install "${apt_options[@]}" "${pkgs[@]}")
+  DEBIAN_FRONTEND=noninteractive apt-get -s "${args[@]}" >/dev/null ||
+    { print_error "Docker 软件包不可用或依赖不兼容"; return 1; }
+  manifest=$(mktemp "$STATE_DIR/.docker-previous.XXXXXX") || return 1
+  if ! systemctl is-active --quiet docker || ! docker info >/dev/null 2>&1 ||
+     ! snapshot_containers >"$manifest"; then
+    rm -f "$manifest"
+    print_error "无法确认 Docker 和容器状态，未更新"
+    return 1
+  fi
   print_info "更新 Docker（${pkgs[*]}）"
-  if ! DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confold \
-    -y -qq install "${apt_options[@]}" "${pkgs[@]}" >/dev/null; then
+  if ! DEBIAN_FRONTEND=noninteractive apt-get "${args[@]}" >/dev/null; then
     print_error "Docker 更新失败"
-    return 1
+    failed=1
   fi
-  if [[ -n $requested ]]; then
-    for p in "${pkgs[@]}"; do
-      if [[ $(dpkg-query -W -f='${Version}' "${p%%=*}" 2>/dev/null) != "$version" ]]; then
-        print_error "Docker 未切换到指定版本 $requested"
-        return 1
-      fi
-    done
-  fi
-  if ! systemctl enable --now docker >/dev/null 2>&1; then
-    print_error "Docker 服务启动失败"
-    return 1
-  fi
-  new=$(docker_current_version)
-  if [[ $old == "$new" ]]; then
-    if [[ -n $requested ]]; then
-      print_ok "Docker 已是 $new"
-    else
-      print_ok "Docker 已是${source}里的最新版 $new"
+  for p in "${pkgs[@]}"; do
+    if [[ $(dpkg-query -W -f='${Version}' "${p%%=*}") != "${p#*=}" ||
+          $(dpkg-query -W -f='${db:Status-Status}' "${p%%=*}") != installed ]]; then
+      print_error "未安装预期的软件包 $p"
+      failed=1
     fi
-  else
-    print_ok "Docker 已从 $old 更新到 $new"
+  done
+  if ! systemctl is-active --quiet docker; then systemctl start docker || failed=1; fi
+  restore_containers "$manifest" || failed=1
+  if (( failed )); then
+    print_error "请检查软件包和服务，更新前的容器状态保存在 $manifest"
+    return 1
   fi
-  # 更新时 Docker 会重启；等一下 Reader，没起来就重新启动它
-  sleep 5
-  if [[ $(docker inspect -f '{{.State.Running}}' reader-next 2>/dev/null) != true && -f $COMPOSE_FILE ]]; then
-    compose up -d >/dev/null 2>&1
-    sleep 2
-  fi
-  echo -e "Reader：$(container_state reader-next)  $(reader_version)"
+  rm -f "$manifest"
+  new=$(docker_current_version)
+  print_ok "Docker $new 运行中（更新前 $old）"
 }
 
 # ─── 重新申请证书 ───
@@ -1989,7 +2121,7 @@ def connection(item, saved):
     require(re.fullmatch("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", uuid))
     require(flow in ("", "xtls-rprx-vision"))
     reality = item["reality-config"]
-    require(set(reality) == {"dest", "private-key", "short-id", "server-names"})
+    require(set(reality) - {"proxy"} == {"dest", "private-key", "short-id", "server-names"})
     require(reality["dest"] == "127.0.0.1:" + fallback)
     sid, sni = one(reality["short-id"]), one(reality["server-names"])
     require(re.fullmatch("([0-9a-fA-F]{2}){0,8}", sid))
@@ -1998,6 +2130,25 @@ def connection(item, saved):
     private = reality["private-key"]
     return dict(VLESS_PORT=port, READER_PUBLIC_PORT=port, UUID=uuid, PRIVATE_KEY=private,
                 PUBLIC_KEY=public_key(private), VLESS_FLOW=flow, VLESS_SNI=sni, SHORT_ID=sid)
+
+
+def local_fallback(text, item):
+    # Reality dials the TLS fallback through Mihomo's inner tunnel before
+    # accepting VLESS. Never probe if that connection may use a user proxy.
+    proxy = item["reality-config"].get("proxy")
+    if proxy:
+        return proxy == "DIRECT"
+    root = mapping(yaml.compose(text, Loader=yaml.SafeLoader))
+    if "mode" in root and root["mode"].value != "rule":
+        return root["mode"].value == "direct"
+    rules = root["rules"].value
+    if not rules:
+        return False
+    first = [x.strip() for x in rules[0].value.split(",")]
+    return (first == ["MATCH", "DIRECT"] or
+            (first[:1] == ["IP-CIDR"] and first[1] in ("127.0.0.0/8", "127.0.0.1/32")
+             and first[2:] in (["DIRECT"], ["DIRECT", "no-resolve"])) or
+            first == ["DST-PORT", fallback, "DIRECT"])
 
 
 def redirect_matches(saved, port):
@@ -2215,6 +2366,7 @@ def main():
 
     require(action == "sync")
     if "VLESS_PORT" in changes:
+        require(local_fallback(text, doc))
         redirect = redirect_matches(saved, changes["VLESS_PORT"])
     pid = service_pid()
     port_key = "SS_PORT" if "SS_PORT" in changes else "VLESS_PORT"
