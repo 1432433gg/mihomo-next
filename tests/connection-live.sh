@@ -177,13 +177,65 @@ SS_PORT=16666
 SS_PASSWORD=$(new_ss_password)
 write_mihomo_config
 save_info
-custom trap
+# Exercise real application, with both the credentials and port held fixed.
+# This extra SOCKS entry point is only for observing the test policy.
+echo 'socks-port: 19775' >>"$MIHOMO_CONF"
+if ! grep -q '^external-controller-unix:' "$MIHOMO_CONF"; then
+  echo "external-controller-unix: $STATE_DIR/mihomo.sock" >>"$MIHOMO_CONF"
+fi
 start
-touch "$root/dropped"
-sync_connection >"$root/output"
-grep -q 同步失败 "$root/output"
-rm "$root/dropped"
-echo "PASS dropped routing-only reload rejected"
+policy() {
+  python3 - "$1" <<'PY'
+import os, socket, sys
+# A fresh loopback connection must reach our sink only for DIRECT.
+with socket.socket() as sink, socket.create_connection(("127.0.0.1", 19775), 2) as client:
+    sink.bind(("127.0.0.1", 0))
+    sink.listen(1)
+    sink.settimeout(1)
+    client.sendall(b"\x05\x01\x00")
+    assert client.recv(2, socket.MSG_WAITALL) == b"\x05\x00"
+    token = os.urandom(32)
+    client.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01" +
+                   sink.getsockname()[1].to_bytes(2, "big") + token)
+    try:
+        peer, _ = sink.accept()
+    except socket.timeout:
+        result = "REJECT"
+    else:
+        with peer:
+            peer.settimeout(1)
+            assert peer.recv(len(token), socket.MSG_WAITALL) == token
+        result = "DIRECT"
+    print("observed loopback policy", result)
+    assert result == sys.argv[1]
+PY
+  [[ $(curl --max-time 2 -fsS --unix-socket "$STATE_DIR/mihomo.sock" http://localhost/rules | jq -r '.rules[-1].proxy') == "$1" ]]
+}
+policy DIRECT
+sed -i 's/MATCH,DIRECT/MATCH,REJECT/' "$MIHOMO_CONF"
+cp "$INFO_FILE" "$root/prior"
+cp "$MIHOMO_CONF" "$root/routing"
+missed=0
+for hook in dropped suppress genuine; do
+  : >"$root/trace"
+  touch "$root/$hook"
+  menu <<<$'6\n1\n0\n0' >"$root/view" 2>"$root/errors"
+  rm "$root/$hook"
+  [[ ! -s $root/errors && $(grep -cx 'reload mihomo' "$root/trace") == 1 ]]
+  [[ $(systemctl show -p MainPID --value mihomo) == "$pid" ]]
+  if grep -Eq '^(start|stop|restart|enable|daemon-reload)' "$root/trace"; then exit 1; fi
+  cmp -s "$MIHOMO_CONF" "$root/routing"
+  if [[ $hook == genuine ]]; then policy REJECT; result=同步成功; else
+    policy DIRECT
+    cmp -s "$INFO_FILE" "$root/prior"
+    result=同步失败
+  fi
+  echo "routing-only $hook, PID $pid, $(grep -oE '同步成功|同步失败' "$root/view")"
+  if ! grep -q "$result" "$root/view"; then missed=1; fi
+done
+if (( missed )); then echo "FAIL routing-only read without apply"; exit 1; fi
+echo "PASS routing-only dropped, unrelated read, genuine apply and retry"
+custom trap
 sync_connection >"$root/output"
 grep -q 同步成功 "$root/output"
 echo "PASS SS route-only sync MATCH,trap"
