@@ -709,12 +709,16 @@ write_mihomo_config() {
       DOMAIN="$DOMAIN" PORT="$VLESS_PORT" UUID="$UUID" PRIVATE_KEY="$PRIVATE_KEY" \
       CADDY_TLS_PORT="$CADDY_TLS_PORT" || return 1
   fi
-  chmod 600 "$MIHOMO_CONF"
+  # Mihomo creates its Unix socket with permissive mode. Keep it inside
+  # the root-only deployment directory. Never add a TCP control listener.
+  sed -i "1i external-controller-unix: $STATE_DIR/mihomo.sock" "$MIHOMO_CONF" &&
+    chmod 600 "$MIHOMO_CONF"
 }
 
 check_mihomo_config() {
-  local out
-  if ! out=$("$MIHOMO_BIN" -t -d "$MIHOMO_CONF_DIR" 2>&1); then
+  local -a extra=()
+  if [[ -n ${1:-} ]]; then extra=(-f "$1"); fi
+  if ! "$MIHOMO_BIN" -t -d "$MIHOMO_CONF_DIR" "${extra[@]}" >/dev/null 2>&1; then
     print_error "Mihomo 配置检查未通过"
     return 1
   fi
@@ -764,11 +768,11 @@ docker_system_name() {
   fi
 }
 
-# Preserve the user's Caddy document. Replace only uniquely identified
-# strings, then verify the complete JSON object against the expected edit.
+# Only the private proposal is edited. Locate the two managed JSON leaves
+# by path, preserving formatting and equal strings at unrelated paths.
 edit_caddy_port() {
   python3 -IB - "$CADDY_CONF" "$INFO_FILE" "$READER_PUBLIC_PORT" "$CADDY_TLS_PORT" "$1" <<'PY'
-import json, os, re, stat, sys, tempfile
+import json, stat, sys
 from pathlib import Path
 
 path, record = map(Path, sys.argv[1:3])
@@ -781,6 +785,33 @@ def unique(pairs):
 
 def location(p):
     return "https://{http.request.host}" + ("" if p == "443" else ":" + p) + "{http.request.uri}"
+
+def span(text, path):
+    # The whole document is already validated, with duplicate keys rejected.
+    # Walk only the requested path, skipping siblings with the JSON decoder.
+    decode = json.JSONDecoder().raw_decode
+    def skip(i):
+        while text[i] in " \t\r\n":
+            i += 1
+        return i
+
+    pos = skip(0)
+    for part in path:
+        obj = text[pos] == "{"
+        pos = skip(pos + 1)
+        index = 0
+        while True:
+            if obj:
+                key, end = decode(text, pos)
+                pos = skip(skip(end) + 1)  # colon
+            else:
+                key = index
+            if key == part:
+                break
+            pos = skip(skip(decode(text, pos)[1]) + 1)  # comma
+            index += 1
+    return pos, decode(text, pos)[1]
+
 
 def edit():
     info = record.read_bytes()
@@ -800,30 +831,25 @@ def edit():
     target = servers["redirect"]["routes"][0]["handle"][0]["headers"]["Location"]
     if target != [location(old)]:
         raise ValueError()
-    if action == "check" or port == old:
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError()
+    if action == "check":
+        if port != old:
+            raise ValueError()
         return
-    changes = {location(old): location(port)}
+    prefix = ("apps", "http", "servers")
+    redirect_path = prefix + ("redirect", "routes", 0, "handle", 0, "headers", "Location", 0)
     target[0] = location(port)
+    edits = [(span(text, redirect_path), target[0])]
     if not vless:
-        changes[":" + old] = ":" + port
         listen[0] = ":" + port
-    def substitute(match):
-        value = json.loads(match.group())
-        return json.dumps(changes[value]) if value in changes else match.group()
-    edited = re.sub(r'"(?:[^"\\]|\\.)*"', substitute, text)
+        edits.append((span(text, prefix + ("reader", "listen", 0)), listen[0]))
+    edited = text
+    for (start, end), value in sorted(edits, reverse=True):
+        edited = edited[:start] + json.dumps(value) + edited[end:]
     if json.loads(edited, object_pairs_hook=unique) != expected:
         raise ValueError()
-    meta = path.lstat()
-    if not stat.S_ISREG(meta.st_mode):
-        raise ValueError()
-    with tempfile.TemporaryDirectory(dir=str(path.parent)) as directory:
-        tmp = Path(directory) / "caddy.json"
-        tmp.write_bytes(edited.encode())
-        os.chown(str(tmp), meta.st_uid, meta.st_gid)
-        os.chmod(str(tmp), stat.S_IMODE(meta.st_mode))
-        if path.read_bytes() != original or record.read_bytes() != info:
-            raise ValueError()
-        os.replace(str(tmp), str(path))
+    path.write_bytes(edited.encode())
 
 try:
     edit()
@@ -1186,10 +1212,11 @@ configure_ingress() {
     if [[ $operation == install ]]; then
       install_caddy && write_caddy_service || return 1
       if ! saved_reader; then write_caddy_config || return 1; fi
-    else
-      edit_caddy_port apply || return 1
     fi
     restart_caddy || return 1
+  fi
+  if [[ $operation == config ]]; then
+    cmp -s "$INFO_FILE" "$snapshot/record" || return 1
   fi
   save_info
 }
@@ -1197,6 +1224,16 @@ configure_ingress() {
 saved_reader() {
   [[ -f $INFO_FILE ]] && grep -Eq '^READER_PUBLIC_PORT=[0-9]+$' "$INFO_FILE"
 }
+
+# Use a same-directory rename even if the snapshot lives on another mount.
+install_proposal() (
+  local proposal=$1 target=$2 prior=$3 record=$4 tmp
+  tmp=$(mktemp "${target%/*}/.ingress.XXXXXX") || return 1
+  trap 'rm -f "$tmp"' EXIT
+  cp -p "$proposal" "$tmp" && [[ -f $target && ! -L $target ]] &&
+    cmp -s "$target" "$prior" && cmp -s "$INFO_FILE" "$record" &&
+    mv -fT "$tmp" "$target"
+)
 
 apply_ingress() (
   local component=$1 operation=$2 version=${3:-} snapshot file service i restored=1
@@ -1208,10 +1245,11 @@ apply_ingress() (
     esac
     return $?
   fi
-  if [[ $component == reader || $component == vless ]] && saved_reader; then
+  if [[ $operation == install && ( $component == reader || $component == vless ) ]] && saved_reader; then
     edit_caddy_port check || return 1
   fi
-  local -a files=() services=()
+  local -a files=() services=() proposals=()
+  local committed=0
   if [[ $component != reader && $component != caddy ]]; then
     check_saved_proxy || return 1
     services+=(mihomo)
@@ -1232,17 +1270,43 @@ apply_ingress() (
       cp -a "$file" "$snapshot/$i" || return 1
     fi
   done
+  if [[ $operation == config ]]; then
+    # Validate both halves of a shared-port edit before installing either.
+    cp -p "$INFO_FILE" "$snapshot/record" || return 1
+    for i in "${!files[@]}"; do
+      file=${files[$i]}
+      [[ -f $file && ! -L $file ]] || return 1
+      proposals[$i]="$snapshot/next-$i.${file##*.}"
+      cp -p "$snapshot/$i" "${proposals[$i]}" || return 1
+      if [[ $file == "$CADDY_CONF" ]]; then
+        saved_reader && CADDY_CONF="${proposals[$i]}" edit_caddy_port propose &&
+          CADDY_CONF="${proposals[$i]}" check_caddy_config || return 1
+      else
+        has_saved_proxy && MIHOMO_CONF="${proposals[$i]}" write_mihomo_config &&
+          check_mihomo_config "${proposals[$i]}" || return 1
+      fi
+    done
+  fi
   for service in "${services[@]}"; do
     if systemctl is-active --quiet "$service"; then active[$service]=1; fi
     enabled[$service]=$(systemctl is-enabled "$service" 2>/dev/null) || :
   done
 
-  # For management the first change is an atomic YAML edit. A rejected
-  # proposal needs no service recovery. Later failures still use the snapshot.
-  if [[ $operation == config && $component != reader && $component != caddy ]]; then
-    has_saved_proxy && write_mihomo_config || return 1
+  if [[ $operation == config ]]; then
+    for i in "${!files[@]}"; do
+      cmp -s "$snapshot/$i" "${files[$i]}" || { print_error "配置已变更，请重试"; return 1; }
+    done
+    for i in "${!files[@]}"; do
+      if ! install_proposal "${proposals[$i]}" "${files[$i]}" "$snapshot/$i" "$snapshot/record"; then
+        print_error "无法应用配置，请检查文件后重试"
+        (( committed )) || return 1
+        break
+      fi
+      ((committed+=1))
+    done
   fi
-  if configure_ingress "$component" "$operation" "$version"; then
+  if [[ $operation != config || $committed == "${#files[@]}" ]] &&
+     configure_ingress "$component" "$operation"; then
     return 0
   fi
 
@@ -1252,6 +1316,10 @@ apply_ingress() (
   done
   for i in "${!files[@]}"; do
     file=${files[$i]}
+    if [[ $operation == config ]]; then
+      (( i < committed )) || continue
+      if ! cmp -s "$file" "${proposals[$i]}"; then restored=0; continue; fi
+    fi
     if [[ -e $snapshot/$i || -L $snapshot/$i ]]; then
       cp -a --remove-destination "$snapshot/$i" "$file" || restored=0
     else
@@ -2037,8 +2105,8 @@ connection_data() {
   python3 -IB - "$1" "$INFO_FILE" "$MIHOMO_CONF" "$CADDY_CONF" "$MIHOMO_BIN" \
     "$CADDY_TLS_PORT" "$READER_PORT" "$DEFAULT_SS_CIPHER" <<'PYTHON'
 import base64
-import ctypes
-import select
+import http.client
+import struct
 import json
 import os
 import re
@@ -2305,20 +2373,95 @@ def local_probe(settings):
             client.wait(timeout=2)
 
 
-def reload_service():
-    # An unchanged listener alone cannot distinguish a routing-only reload
-    # from a lost SIGHUP. Observe the config read, then authenticate.
-    libc = ctypes.CDLL(None)
-    fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
-    require(fd >= 0)
-    try:
-        require(libc.inotify_add_watch(fd, os.fsencode(config), 0x10) >= 0)  # IN_CLOSE_NOWRITE
+def active_rules(sock_path, pid):
+    # Never follow an HTTP redirect, send credentials or dial a TCP endpoint.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(1)
+        conn.connect(str(sock_path))
+        peer, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        require(peer == pid and uid == 0)
+        conn.sendall(b"GET /rules HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        with http.client.HTTPResponse(conn) as response:
+            response.begin()
+            require(response.status == 200)
+            return json.loads(response.read(16 * 1024 * 1024))["rules"]
+
+
+def policy_matches(wanted, active):
+    if len(wanted) != len(active):
+        return False
+    for rule, current in zip(wanted, active):
+        # Commas inside logical predicates do not separate rule arguments.
+        parts = [part.strip() for part in rule.rsplit(")", 1)[-1].split(",")]
+        while parts and parts[-1] in ("no-resolve", "src"):
+            parts.pop()
+        if not parts or current.get("proxy") != parts[-1]:
+            return False
+        kind = rule.split(",", 1)[0].strip().upper().replace("-", "")
+        if kind in ("MATCH", "DOMAIN", "DOMAINKEYWORD", "DOMAINSUFFIX", "RULESET"):
+            if current["type"].upper() != kind:
+                return False
+            if kind != "MATCH" and current["payload"].lower() != parts[1].lower():
+                return False
+    return True
+
+
+def listener_sockets(pid):
+    # Legacy installations lack the private control socket. A newly bound
+    # service socket can still prove that a changed listener was installed.
+    rows = run("ss", "-Hlnpte", timeout=2).decode().splitlines()
+    return {m.group(1) for row in rows if "pid=%d," % pid in row
+            for m in [re.search(r"\bino:(\d+)", row)] if m}
+
+
+def reload_service(pid, text, port, changed):
+    root = mapping(yaml.compose(text, Loader=yaml.SafeLoader))
+    controller = root.get("external-controller-unix")
+    path = record.parent / "mihomo.sock"
+    private = controller is not None and controller.value == str(path)
+    with ExitStack() as stack:
+        if private:
+            parent = path.parent.stat()
+            require(parent.st_uid == 0 and not parent.st_mode & 0o077)
+            expected = [rule.value for rule in root["rules"].value] if "rules" in root else []
+            previous = None
+            try:
+                # Pin the old inode to exclude name reuse during the reload.
+                fd = os.open(str(path), os.O_PATH | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                pass
+            else:
+                stack.callback(os.close, fd)
+                previous = os.fstat(fd)
+                require(stat.S_ISSOCK(previous.st_mode))
+        else:
+            previous = listener_sockets(pid)
+
         run("systemctl", "reload", "mihomo", timeout=10)
-        require(select.select([fd], [], [], 5)[0])
-        event = os.read(fd, 4096)
-        require(int.from_bytes(event[4:8], sys.byteorder) & 0x10)
-    finally:
-        os.close(fd)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            require(service_pid() == pid)
+            try:
+                if private:
+                    # Mihomo rebinds the API after parsing, before dispatching
+                    # rules. Wait for both a new generation and its live table.
+                    now = path.lstat()
+                    if (stat.S_ISSOCK(now.st_mode) and
+                            (previous is None or not os.path.samestat(previous, now)) and
+                            policy_matches(expected, active_rules(path, pid)) and
+                            os.path.samestat(now, path.lstat())):
+                        return
+                elif changed:
+                    rows = run("ss", "-Hlnpte", "sport = :" + port, timeout=2).decode()
+                    inode = re.search(r"\bino:(\d+)", rows)
+                    if inode and inode.group(1) not in previous and "pid=%d," % pid in rows:
+                        return
+                else:
+                    break
+            except (OSError, http.client.HTTPException, ValueError):
+                pass
+            time.sleep(0.2)
+    raise ValueError("unconfirmed reload")
 
 
 def verify(pid, changes):
@@ -2433,7 +2576,8 @@ def main():
     run(binary, "-t", "-d", str(config.parent), timeout=15)
     unchanged()
     require(pid == service_pid())
-    reload_service()
+    reload_service(pid, text, port, any(saved.get(k) != v for k, v in changes.items()))
+    unchanged()
     verify(pid, changes)
     stored.update(changes)
     data = "".join(k + "=" + v + "\n" for k, v in stored.items()).encode()

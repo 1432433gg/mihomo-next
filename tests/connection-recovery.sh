@@ -24,7 +24,7 @@ systemctl() {
   if [[ $1 == is-enabled ]]; then echo enabled; fi
   return 0
 }
-check_mihomo_config() { [[ ! -e reject-after-write ]]; }
+check_mihomo_config() { [[ $# -gt 0 || ! -e reject-after-write ]]; }
 sleep() { :; }
 python3() {
   if [[ $3 == sync && -e injected ]]; then

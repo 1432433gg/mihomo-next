@@ -95,7 +95,10 @@ if ns["action"] == "sync" and mode in ("port-retry", "live-retry"):
 if ns["action"] == "sync" and mode != "live-retry":
     print("suppressed stdout")
     print("suppressed stderr", file=sys.stderr)
-    ns.update(run=run, local_probe=probe)
+    # Only the isolated systemd suite can prove a real reload and live auth.
+    def reload_fixture(pid, text, port, changed):
+        run("systemctl", "reload", "mihomo")
+    ns.update(run=run, local_probe=probe, reload_service=reload_fixture)
     ns["time"].monotonic = lambda: clock
     ns["time"].sleep = advance
     if mode == "save":
