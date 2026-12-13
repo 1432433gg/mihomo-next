@@ -161,7 +161,7 @@ mock_compose() {
       ;;
     up)
       echo "compose $*" >>"$calls"
-      [[ $* == "up -d --no-deps $service" || $* == "up --no-start --no-deps $service" ]] || return 1
+      [[ $* == "up -d --no-deps --force-recreate $service" || $* == "up -d --no-deps $service" || $* == "up --no-start --no-deps $service" ]] || return 1
       [[ $service == reader || $service == webview ]] || return 1
       ref=$(awk -v service="$service" '
         /^  [^ ]/ { selected = ($1 == service ":") }
@@ -321,7 +321,7 @@ mkdir -p "$STATE_DIR"
 echo 'MODE=reality' >"$STATE_DIR/info.conf"
 for choice in 1 2 3 4 5 6; do
   unchanged "$choice"
-  has '这是旧版本的安装，请重装系统后再使用 1.2.1' "$root/output"
+  has '这是旧版本的安装，请重装系统后再使用 1.2.2' "$root/output"
 done
 capture legacy
 
@@ -368,7 +368,7 @@ for name in vless ss reader; do
       has '22222222-2222' "$MIHOMO_CONF"
       if has 'restart caddy' "$calls"; then fail 'UUID restarted caddy'; fi
       run_ok $'4\n2\n10443'
-      requests caddy/caddy.json
+      requests
       has '10443' "$MIHOMO_CONF"
       has 'host}:10443' "$CADDY_CONF"
       continue ;;
@@ -409,7 +409,7 @@ cmp "$CADDY_CONF" "$root/caddy-before"
 cmp "$COMPOSE_FILE" "$root/compose-before"
 cp "$MIHOMO_CONF" "$root/ss-before"
 run_ok $'4\n3\n5443'
-requests caddy/caddy.json
+requests
 has '"listen": [":5443"]' "$CADDY_CONF"
 has 'host}:5443' "$CADDY_CONF"
 cmp "$MIHOMO_CONF" "$root/ss-before"
@@ -424,14 +424,18 @@ busy=""
 run_ok $'4\n5\n1.19.34'
 requests
 run_ok $'4\n6\n2.11.9'
-requests caddy/caddy.json
+requests
 (
   apt_update() { echo apt-update >>"$calls"; }
-  dpkg-query() { [[ $3 == docker-ce || $3 == docker-ce-cli ]] && echo installed; }
-  apt-get() { echo "apt-get $*" >>"$calls"; }
+  dpkg-query() {
+    [[ $3 == docker-ce || $3 == docker-ce-cli ]] || return 1
+    if [[ $2 == *Status* ]]; then echo installed; elif [[ -f $root/upgraded ]]; then echo 2; else echo 1; fi
+  }
+  apt-cache() { echo 'Candidate: 2'; }
+  apt-get() { echo "apt-get $*" >>"$calls"; if [[ $1 != -s ]]; then touch "$root/upgraded"; fi; }
   run_ok $'4\n7\n'
-  has 'install --only-upgrade --no-remove docker-ce docker-ce-cli' "$calls"
-  has 'enable --now docker' "$calls"
+  has 'install --only-upgrade --no-remove docker-ce=2 docker-ce-cli=2' "$calls"
+  if has 'compose up' "$calls"; then fail 'broad recovery'; fi
   requests
 )
 run_ok $'4\n8\n1.2.1'
@@ -527,17 +531,17 @@ for entry in plugin standalone; do
   run_fail $'4\n6\n1.1.2'
   has '1.1.0-default false exited' "$STATE_DIR/webview.container"
   run_ok $'4\n6\nv1.1.2'
-  requests webview/docker-compose.webview.yaml webview/webview-seccomp.json
+  requests webview/docker-compose.webview.yaml
   [[ $(<"$VERSION_FILE") == 1.1.2 ]]
   cmp "$TOKEN_FILE" "$root/token"
   run_ok $'4\n5\n1.2.1'
   requests webview/docker-compose.webview.yaml
-  missing=caddy/caddy.json
+  touch "$root/fail-caddy"
   cp "$COMPOSE_FILE" "$root/before"
   run_fail 3
   has '已恢复原 Reader 部署' "$root/output"
   cmp "$COMPOSE_FILE" "$root/before"
-  missing=""
+  rm "$root/fail-caddy"
   run_ok 3
   cmp "$TOKEN_FILE" "$root/token"
   has 'CUSTOM=kept' "$READER_ENV"

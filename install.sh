@@ -1062,7 +1062,10 @@ render_compose() {
 
 deploy_reader() (
   local target=$1 completion=${2:-} reader_ref image_id next previous=""
-  local old_ref="" old_id old_running details had_reader=0 out failure=""
+  local old_ref="" old_id="" old_running details had_reader=0 out failure=""
+  local explicit=${3:-0} env_digest stamp=$STATE_DIR/reader/.applied-env
+  local -a force=()
+  if [[ $explicit == 1 ]]; then force+=(--force-recreate); fi
   valid_image_tag "$target" || { print_error "Reader 版本无效：$target"; return 1; }
   reader_ref="$READER_IMAGE:$target"
   mkdir -p "$STATE_DIR/reader" || return 1
@@ -1074,6 +1077,7 @@ deploy_reader() (
     had_reader=1
     details=$(docker inspect -f '{{.Config.Image}} {{.Image}} {{.State.Running}}' reader-next) || return 1
     read -r old_ref old_id old_running <<<"$details"
+    [[ $old_ref == "$READER_IMAGE:"* && -n $old_id ]] || return 1
   fi
 
   next=$(mktemp "$STATE_DIR/reader/.compose.XXXXXX") || return 1
@@ -1093,21 +1097,37 @@ deploy_reader() (
     previous=$(mktemp "$STATE_DIR/.reader-previous.XXXXXX") || return 1
     cp -p "$COMPOSE_FILE" "$previous" && chmod --reference="$COMPOSE_FILE" "$next" || return 1
   fi
+  env_digest=$(sha256sum "$READER_ENV") || return 1
   print_info "下载 Reader 镜像 $reader_ref"
-  if ! docker pull "$reader_ref"; then
-    print_error "Reader 镜像拉取失败：$reader_ref"
+  if ! docker pull "$reader_ref" ||
+     ! image_id=$(docker image inspect -f '{{.Id}}' "$reader_ref") || [[ -z $image_id ]]; then
+    if [[ $reader_ref == "$old_ref" ]]; then
+      docker image tag "$old_id" "$old_ref" || print_error "Reader 镜像标签恢复失败"
+    fi
+    print_error "Reader 镜像拉取或检查失败：$reader_ref"
     return 1
   fi
-  if ! image_id=$(docker image inspect -f '{{.Id}}' "$reader_ref") ||
-     ! mv -fT "$next" "$COMPOSE_FILE"; then
-    if [[ $had_reader == 1 && $reader_ref == "$old_ref" ]]; then
-      docker image tag "$old_id" "$old_ref"
+  if [[ $completion == save-info && $explicit == 0 && $image_id == "$old_id" ]]; then
+    # Avoid changing a pinned reference just because latest is an alias.
+    if [[ $reader_ref != "$old_ref" ]]; then
+      reader_ref=$old_ref READER_VERSION=${old_ref##*:}
+      render_compose "$next" "$READER_VERSION" "$webview" || return 1
     fi
-    print_error "无法读取 Reader 镜像或替换 Compose 配置"
+    if [[ -f $stamp && $(<"$stamp") == "$image_id $env_digest" ]] &&
+       cmp -s "$next" "$COMPOSE_FILE" && reader_service_ready reader "$reader_ref" "$image_id"; then
+      print_ok "Reader 镜像和设置没有变化"
+      return 0
+    fi
+  fi
+  if ! mv -fT "$next" "$COMPOSE_FILE"; then
+    if [[ $reader_ref == "$old_ref" ]]; then
+      docker image tag "$old_id" "$old_ref" || print_error "Reader 镜像标签恢复失败"
+    fi
+    print_error "无法替换 Compose 配置"
     return 1
   fi
 
-  if ! out=$(compose up -d --no-deps reader 2>&1); then
+  if ! out=$(compose up -d --no-deps "${force[@]}" reader 2>&1); then
     printf '%s\n' "$out" | tail -n 8 >&2
     failure="Docker Compose 启动失败"
   elif ! reader_service_ready reader "$reader_ref" "$image_id"; then
@@ -1139,6 +1159,11 @@ deploy_reader() (
       fi
     fi
     return 1
+  fi
+  # The digest is only a cache. With no trusted digest, let Compose
+  # reconcile effective settings without forcing a replacement.
+  if ! printf '%s\n' "$image_id $env_digest" >"$next" || ! mv -fT "$next" "$stamp"; then
+    rm -f "$stamp"
   fi
   print_ok "Reader $target 运行中"
 )
@@ -1503,18 +1528,18 @@ update_caddy() {
 }
 
 update_reader() {
-  local version old_image old_version new_version
+  local version old_image old_version new_version explicit=0
   read -rp "请输入 Reader 版本号 [回车=最新版]：" version || return 1
   version=$(echo "$version" | tr -d '[:space:]')
   if [[ -z $version ]]; then
     READER_VERSION=latest
   else
+    explicit=1
     READER_VERSION=${version#v}
   fi
-  # 镜像没变也照常 up -d，改过的 reader.env 才会生效；只是提示不同
   old_image=$(docker inspect -f '{{.Image}}' reader-next 2>/dev/null)
   old_version=$(reader_image_version)
-  deploy_reader "$READER_VERSION" save-info || return 1
+  deploy_reader "$READER_VERSION" save-info "$explicit" || return 1
   new_version=$(reader_image_version)
   if [[ -n $old_image && $(docker inspect -f '{{.Image}}' reader-next 2>/dev/null) == "$old_image" ]]; then
     if [[ $READER_VERSION == latest ]]; then
@@ -1532,6 +1557,7 @@ update_reader() {
 update_webview() (
   local webview lookup details old_ref="" old_id old_running old_version target ref image_id
   local reader_ref reader_id reader_running label first=0 reader_attempted=0
+  local -a force=()
   local out failure="" restored=1 snapshot next workspace_token="" profile_changed=0
   if [[ ! -f $COMPOSE_FILE ]] || ! reader_owned; then
     print_error "未找到本项目的 Reader，请先通过菜单 1 或 3 安装"
@@ -1574,6 +1600,8 @@ update_webview() (
       print_error "无法访问 GitHub API，可以手动指定版本号"
       return 1
     }
+  elif [[ $first == 0 ]]; then
+    force+=(--force-recreate)
   fi
   target=${target#v}
   valid_image_tag "$target" || { print_error "WebView 版本无效：$target"; return 1; }
@@ -1601,32 +1629,40 @@ update_webview() (
   ' EXIT
   cp -p "$COMPOSE_FILE" "$snapshot/compose" || return 1
   printf '%s\n' "$target" >"$snapshot/version" || return 1
-  template_file webview/webview-seccomp.json || return 1
-  if [[ -f $PROFILE_FILE ]]; then cp -p "$PROFILE_FILE" "$snapshot/profile" || return 1; fi
-  cp "$TEMPLATE_FILE" "$snapshot/new-profile" &&
-    mv -fT "$snapshot/new-profile" "$PROFILE_FILE" || return 1
-  profile_changed=1
+  if [[ ! -f $PROFILE_FILE ]]; then
+    template_file webview/webview-seccomp.json || return 1
+    cp "$TEMPLATE_FILE" "$snapshot/new-profile" &&
+      mv -fT "$snapshot/new-profile" "$PROFILE_FILE" || return 1
+    profile_changed=1
+  fi
   workspace_token=$(ensure_webview_workspace_token) || {
     print_error "无法生成或读取 WebView 工作区验证密钥"
     return 1
   }
   render_compose "$next" "$READER_VERSION" "$target" || return 1
   print_info "下载 WebView 镜像 $ref"
-  if ! docker pull "$ref"; then
-    print_error "WebView 镜像拉取失败：$ref"
+  if ! docker pull "$ref" ||
+     ! image_id=$(docker image inspect -f '{{.Id}}' "$ref") || [[ -z $image_id ]]; then
+    if [[ $ref == "$old_ref" ]]; then
+      docker image tag "$old_id" "$old_ref" || print_error "WebView 镜像标签恢复失败"
+    fi
+    print_error "WebView 镜像拉取或检查失败：$ref"
     return 1
   fi
-  if ! image_id=$(docker image inspect -f '{{.Id}}' "$ref"); then
-    [[ $ref != "$old_ref" ]] || docker image tag "$old_id" "$old_ref"
-    print_error "无法读取 WebView 镜像：$ref"
-    return 1
+  if [[ $first == 0 && ${#force[@]} == 0 && $image_id == "$old_id" &&
+        $profile_changed == 0 && $workspace_token == existing && -s $VERSION_FILE ]] &&
+     reader_service_ready webview "$old_ref" "$image_id"; then
+    print_ok "WebView 镜像没有变化"
+    return 0
   fi
   if ! mv -fT "$next" "$COMPOSE_FILE"; then
-    [[ $ref != "$old_ref" ]] || docker image tag "$old_id" "$old_ref"
+    if [[ $ref == "$old_ref" ]]; then
+      docker image tag "$old_id" "$old_ref" || print_error "WebView 镜像标签恢复失败"
+    fi
     print_error "无法替换 WebView Compose 配置"
     return 1
   fi
-  if ! out=$(compose up -d --no-deps webview 2>&1); then
+  if ! out=$(compose up -d --no-deps "${force[@]}" webview 2>&1); then
     printf '%s\n' "$out" | tail -n 8 >&2
     failure="WebView 启动失败"
   elif ! reader_service_ready webview "$ref" "$image_id"; then
@@ -1638,7 +1674,7 @@ update_webview() (
       failure="无法保留当前 Reader 镜像"
     else
       reader_attempted=1
-      if [[ $first == 0 && $reader_running == false ]]; then
+      if [[ $reader_running == false ]]; then
         restore_compose_service reader "$reader_ref" "$reader_id" "$reader_running" ||
           failure="Reader 验证配置无法同步"
       elif ! compose up -d --no-deps reader || ! reader_service_ready reader "$reader_ref" "$reader_id"; then
