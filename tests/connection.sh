@@ -74,6 +74,7 @@ for choice in 4 5 6; do
 done
 echo 'PASS clean exit, EOF, invalid main input, colors, platform guard and missing state'
 warning=$'\033[33m[提示] 配置已变更，请同步。\033[0m'
+routing_failed=0
 for kind in reader ss combined vless; do
   for port in 443 15443; do
     rm -f "$INFO_FILE" "$MIHOMO_CONF"
@@ -140,6 +141,36 @@ PY
       if [[ $port != 443 ]]; then url+=:$port; fi
       grep -Fxq "访问地址：$url" plain
     fi
+    if [[ $kind == ss || $kind == vless ]]; then
+      cp plain original
+      cp "$MIHOMO_CONF" default
+      sed -i '/^rules:/,$d' "$MIHOMO_CONF"
+      cat >>"$MIHOMO_CONF" <<'ROUTES'
+# user policy
+dns: {enable: false}
+proxies:
+  - {name: local, type: socks5, server: 127.0.0.1, port: 19876}
+proxy-groups:
+  - {name: policy, type: select, proxies: &choices [local, DIRECT]}
+  - {name: other, type: select, proxies: *choices}
+proxy-providers: {}
+rule-providers: {}
+rules:
+  - DOMAIN,example.invalid,policy
+  - MATCH,REJECT
+ROUTES
+      sha256sum "$INFO_FILE" "$MIHOMO_CONF" >hashes
+      view $'6\n0\n0'
+      sha256sum -c --status hashes
+      [[ ! -s calls ]]
+      if ! cmp -s original plain; then
+        echo "FAIL routing-only $kind changed Connection, warning count $(grep -c 配置已变更 plain)"
+        routing_failed=1
+      else
+        echo "PASS routing-only $kind identical view, no service calls, unchanged $(cut -c1-12 hashes | paste -sd / -)"
+      fi
+      cp default "$MIHOMO_CONF"
+    fi
     cmp old "$INFO_FILE"
     echo "PASS status and Connection $kind port $port"
     if [[ $port == 443 ]]; then redact | sed -n '/^—————— 查看 Connection/,/^0\.  返回主菜单/p'; fi
@@ -151,6 +182,7 @@ PY
     fi
   done
 done
+[[ $routing_failed == 0 ]]
 
 rm -f "$INFO_FILE"
 load_info
