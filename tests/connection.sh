@@ -153,8 +153,10 @@ proxies:
 proxy-groups:
   - {name: policy, type: select, proxies: &choices [local, DIRECT]}
   - {name: other, type: select, proxies: *choices}
-proxy-providers: {}
-rule-providers: {}
+proxy-providers:
+  backup: {type: file, path: ./backup.yaml}
+rule-providers:
+  domains: {type: file, behavior: domain, path: ./domains.yaml}
 rules:
   - DOMAIN,example.invalid,policy
   - MATCH,REJECT
@@ -169,6 +171,21 @@ ROUTES
       else
         echo "PASS routing-only $kind identical view, no service calls, unchanged $(cut -c1-12 hashes | paste -sd / -)"
       fi
+      sed -i '/^listeners:/a\  - {name: other, type: http, listen: 127.0.0.1, port: 12801}' "$MIHOMO_CONF"
+      connection_data compare
+      if [[ $kind == ss ]]; then managed=ss-in; else managed=vless-reality-in; fi
+      sed -i "s/name: other, type: http/name: $managed, type: http/" "$MIHOMO_CONF"
+      if connection_data compare 2>/dev/null; then exit 1; fi
+      sed -i "s/name: $managed/name: missing/g" "$MIHOMO_CONF"
+      if connection_data compare 2>/dev/null; then exit 1; fi
+      cp default "$MIHOMO_CONF"
+      sed -i 's/^    port: /    port: \&shared /' "$MIHOMO_CONF"
+      echo 'user-port: *shared' >>"$MIHOMO_CONF"
+      cp "$MIHOMO_CONF" alias
+      if connection_data compare 2>/dev/null; then exit 1; fi
+      if menu <<<$'4\n2\n16666' >"$out" 2>&1; then exit 1; fi
+      cmp -s alias "$MIHOMO_CONF"
+      echo "PASS $kind second listener allowed, duplicate/missing name and shared scalar rejected"
       cp default "$MIHOMO_CONF"
     fi
     cmp old "$INFO_FILE"

@@ -13,18 +13,25 @@ root=$(mktemp -d)
 unit=connection-test-$$.service
 unit_file=/run/systemd/system/$unit
 [[ ! -e $unit_file ]]
-export unit root
+caddy_unit=connection-caddy-$$.service
+caddy_file=/run/systemd/system/$caddy_unit
+[[ ! -e $caddy_file ]]
+export unit caddy_unit root
 cleanup() {
-  /usr/bin/systemctl stop "$unit" >/dev/null 2>&1 || :
-  rm -f "$unit_file"
+  /usr/bin/systemctl stop "$unit" "$caddy_unit" >/dev/null 2>&1 || :
+  rm -f "$unit_file" "$caddy_file"
   /usr/bin/systemctl daemon-reload
-  if [[ -n ${caddy_pid:-} ]]; then kill "$caddy_pid" || :; fi
   if [[ -n ${watcher:-} ]]; then kill "$watcher" 2>/dev/null || :; fi
   rm -rf "$root"
 }
 trap cleanup EXIT
 ip link set lo up
-MIHOMO_BIN=$(command -v mihomo)
+detect_system
+MIHOMO_BIN=$root/mihomo
+CADDY_BIN=$root/caddy-bin
+CADDY_XDG=$root
+cp "$(command -v mihomo)" "$MIHOMO_BIN"
+cp "$(command -v caddy)" "$CADDY_BIN"
 MIHOMO_CONF_DIR=$root/server
 MIHOMO_CONF=$MIHOMO_CONF_DIR/config.yaml
 STATE_DIR=$root/state
@@ -39,10 +46,23 @@ ExecReload=/bin/kill -HUP \$MAINPID
 StandardOutput=null
 StandardError=null
 EOF
+cat >"$caddy_file" <<EOF
+[Service]
+NetworkNamespacePath=/proc/$$/ns/net
+WorkingDirectory=$root
+Environment=XDG_DATA_HOME=$root XDG_CONFIG_HOME=$root
+ExecStart=$CADDY_BIN run --config $CADDY_CONF
+StandardOutput=null
+StandardError=null
+EOF
 # Map the production name to this run's isolated systemd unit.
 cat >"$root/systemctl" <<'EOF'
 #!/bin/bash
-[[ ${!#} == mihomo ]] || exit 1
+case ${!#} in
+  mihomo) ;;
+  caddy) unit=$caddy_unit ;;
+  *) exit 1 ;;
+esac
 echo "$*" >>"$root/trace"
 if [[ $1 == reload && -e $root/suppress ]]; then
   # Simulate a read followed by a dropped apply. A file event alone must fail.
@@ -225,8 +245,8 @@ export XDG_DATA_HOME=$root XDG_CONFIG_HOME=$root
 cd "$root"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout key.pem -out cert.pem -days 1 -subj "/CN=$DOMAIN" -addext "subjectAltName=DNS:$DOMAIN,DNS:alt.example.invalid" 2>/dev/null
 jq '.apps.tls = {"certificates":{"load_files":[{"certificate":"cert.pem","key":"key.pem"}]}} | .apps.http.servers.reader.automatic_https.disable_certificates=true' caddy.json >local.json
-caddy run --config local.json >/dev/null 2>&1 &
-caddy_pid=$!
+mv local.json caddy.json
+systemctl start caddy
 custom REJECT
 start
 # RFC 7748 Alice, independent expected public key.
@@ -315,9 +335,33 @@ UUID=$(new_uuid)
 write_mihomo_config
 save_info
 connection_data compare
-kill -0 "$caddy_pid"
+systemctl is-active --quiet caddy
 echo 'PASS VLESS management preserves synced fields, Caddy unchanged'
 
 [[ -e watching && ! -e leak ]]
 kill -0 "$watcher"
 echo 'PASS loopback only, no TCP or UDP at the configured proxy, SS UDP owner + isolated payload'
+
+# Optional local release cache for an actual in-place systemd repair.
+if [[ -n ${RELEASE_CACHE:-} ]]; then
+  wget() {
+    local url=${!#}
+    while [[ $1 != -O ]]; do shift; done
+    cp "$RELEASE_CACHE/${url##*/}" "$2"
+  }
+  # A pending edit may load on restart, but must not update the record.
+  sed -i "s/uuid: .*/uuid: $(new_uuid)/" "$MIHOMO_CONF"
+  if connection_data compare 2>/dev/null; then exit 1; fi
+  sha256sum "$MIHOMO_CONF" "$CADDY_CONF" "$INFO_FILE" key.pem cert.pem >protected
+  for component in mihomo caddy; do
+    before=$(systemctl show -p MainPID --value "$component")
+    version=$("${component}_current_version")
+    [[ -n $version ]]
+    "update_$component" <<<"$version"
+    after=$(systemctl show -p MainPID --value "$component")
+    [[ $before != "$after" && $after -gt 1 ]]
+    sha256sum -c --status protected
+    if connection_data compare 2>/dev/null; then exit 1; fi
+    echo "PASS real $component $version same-version repair PID $before -> $after, unchanged config, cert and pending record"
+  done
+fi
