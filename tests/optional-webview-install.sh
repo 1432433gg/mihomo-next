@@ -74,7 +74,7 @@ time_sync_state() { echo fixture; }
 now_time() { echo fixture; }
 cert_exists() { return 1; }
 congestion_state() { echo fixture; }
-github_latest_tag() { echo "latest $1" >>"$calls"; echo v1.1.0; }
+github_latest_tag() { echo "latest $1" >>"$calls"; echo "${fixture_latest:-v1.1.0}"; }
 
 image_id() {
   if [[ -f $STATE_DIR/${1##*:}.tag ]]; then
@@ -89,7 +89,7 @@ docker() {
     compose) shift; [[ $entry == plugin ]] && mock_compose "$@" ;;
     pull)
       echo "pull $2" >>"$calls"
-      [[ $2 != *:missing ]] && echo "sha256:${2##*/}-default" >"$STATE_DIR/${2##*:}.tag"
+      [[ $2 != *:missing ]] && echo "sha256:${2##*/}-${fixture_digest:-default}" >"$STATE_DIR/${2##*:}.tag"
       ;;
     image)
       if [[ $2 == tag ]]; then
@@ -99,7 +99,7 @@ docker() {
       else
         echo "label $5" >>"$calls"
         case "$5" in
-          *reader-next:latest-*|*reader-next:1.2.1-*) echo 1 ;;
+          *reader-next:latest-*|*reader-next:1.2.1-*|*reader-next:1.2.6-*) echo 1 ;;
           *) echo '<no value>' ;;
         esac
       fi
@@ -352,8 +352,20 @@ for name in vless ss reader; do
   if [[ $name != reader ]]; then
     cmp "$repo/mihomo/mihomo.service" "$MIHOMO_SERVICE"
   fi
+  if [[ -f $MIHOMO_CONF ]]; then
+    sed -i 's/MATCH,DIRECT/MATCH,REJECT/' "$MIHOMO_CONF"
+    echo '# preserve policy' >>"$MIHOMO_CONF"
+    cp "$MIHOMO_CONF" "$root/original-yaml"
+  fi
+  if [[ -f $CADDY_CONF ]]; then
+    sed -i 's/max-age=31536000/max-age=123456/' "$CADDY_CONF"
+    cp "$CADDY_CONF" "$root/original-caddy"
+  fi
   cp "$INFO_FILE" "$root/expected"
   run_ok "$choice"
+  if [[ -f $MIHOMO_CONF ]]; then cmp -s "$MIHOMO_CONF" "$root/original-yaml"; fi
+  if [[ -f $CADDY_CONF ]]; then cmp -s "$CADDY_CONF" "$root/original-caddy"; fi
+  echo "PASS $name repeated deployment preserves custom files"
   cmp "$root/expected" "$INFO_FILE"
   run_ok $'4\n0\n5'
   capture "$label"
@@ -371,6 +383,12 @@ for name in vless ss reader; do
       requests
       has '10443' "$MIHOMO_CONF"
       has 'host}:10443' "$CADDY_CONF"
+      has 'max-age=123456' "$CADDY_CONF"
+      has 'MATCH,REJECT' "$MIHOMO_CONF"
+      sed -E 's/uuid: .*/uuid: [redacted]/;s/port: 10443/port: 443/' "$MIHOMO_CONF" >"$root/redacted"
+      sed -E 's/uuid: .*/uuid: [redacted]/' "$root/original-yaml" | cmp -s - "$root/redacted"
+      sed 's/host}:10443/host}/' "$CADDY_CONF" | cmp -s - "$root/original-caddy"
+      echo "PASS VLESS diff UUID [redacted] port 443 -> 10443 and redirect only"
       continue ;;
     ss)
       check_management "${ss_items[@]}" "$mihomo_item"
@@ -556,5 +574,70 @@ for entry in plugin standalone; do
     [[ $(stat -c %a "$STATE_DIR") == 700 && $(stat -c %a "$INFO_FILE") == 600 && $(stat -c %a "$TOKEN_FILE") == 600 ]]
   fi
   echo "PASS $entry WebView token, version, data, Reader reinstall and stopped service recovery"
+  # Compare target and sibling identities, including moved tags.
+  test_images() {
+    local service=$1 item=$2 sibling=$3 version=$4 other=$5 stage id
+    local target_file=$STATE_DIR/$service.container
+    cp "$STATE_DIR/$sibling.container" "$root/sibling"
+    sha256sum "$TOKEN_FILE" "$PROFILE_FILE" "$STATE_DIR/reader-data" >"$root/fixed"
+    if [[ $service == webview ]]; then fixture_latest=v$version; fi
+    for stage in same newer older; do
+      cp "$target_file" "$root/same"
+      run_ok "4"$'\n'"$item"$'\n'"v$version"
+      has "up -d --no-deps --force-recreate $service" "$calls" || fail force
+      if cmp -s "$target_file" "$root/same"; then fail identical; fi
+      cmp "$root/sibling" "$STATE_DIR/$sibling.container"
+      echo "PASS $entry $service explicit $stage $(cat "$target_file")"
+      if [[ $stage == same ]]; then local previous=$version; version=$other; else version=$previous; fi
+    done
+    local select="4"$'\n'"$item"$'\n'
+    # First bring Reader onto latest. WebView already uses the resolved release.
+    if [[ $service == reader ]]; then run_ok "$select"; fi
+    cp "$target_file" "$root/same"
+    run_ok "$select"
+    cmp "$target_file" "$root/same"
+    if has 'compose up' "$calls"; then fail noop; fi
+    echo "PASS $entry $service Enter unchanged $(cat "$target_file")"
+    if [[ $service == reader ]]; then
+      echo 'NEW_SETTING=applied' >>"$READER_ENV"
+      run_ok "$select"
+      has 'up -d --no-deps reader' "$calls" || fail env
+      if cmp -s "$target_file" "$root/same"; then fail environment; fi
+      echo "PASS $entry changed reader.env $(cat "$target_file")"
+    fi
+    fixture_digest=updated
+    run_ok "$select"
+    has '-updated true' "$target_file" || fail changed
+    echo "PASS $entry $service Enter changed $(cat "$target_file")"
+    cmp "$root/sibling" "$STATE_DIR/$sibling.container"
+    sha256sum "$INFO_FILE" "$VERSION_FILE" "$COMPOSE_FILE" "$READER_ENV" >>"$root/fixed"
+    id=$(cut -d' ' -f2 "$target_file")
+    for stage in pull unhealthy persist; do
+      fixture_digest=moved
+      if [[ $stage == pull ]]; then
+        run_fail "${select}missing"
+      elif [[ $stage == unhealthy ]]; then
+        echo unhealthy >"$STATE_DIR/fail-$service"
+        run_fail "$select"
+      else
+        (
+          mv() {
+            if [[ $service == reader && ${!#} == "$INFO_FILE" ]] ||
+               [[ $service == webview && ${!#} == "$VERSION_FILE" ]]; then return 1; fi
+            command mv "$@"
+          }
+          run_fail "$select"
+        )
+      fi
+      sha256sum -c --status "$root/fixed"
+      cmp "$root/sibling" "$STATE_DIR/$sibling.container"
+      has "$id true" "$target_file" || fail rollback
+      [[ $(image_id "$(cut -d' ' -f1 "$target_file")") == "$id" ]]
+      echo "PASS $entry $service $stage restored $(cat "$target_file"), sibling, data and files unchanged"
+    done
+    unset fixture_latest fixture_digest
+  }
+  test_images reader 5 webview 1.2.1 1.2.6
+  test_images webview 6 reader 1.1.2 1.1.3
   SCRIPT_DIR=$repo
 done

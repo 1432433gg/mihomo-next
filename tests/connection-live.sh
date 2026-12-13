@@ -44,7 +44,12 @@ cat >"$root/systemctl" <<'EOF'
 #!/bin/bash
 [[ ${!#} == mihomo ]] || exit 1
 echo "$*" >>"$root/trace"
-if [[ $1 == reload && -e $root/suppress ]]; then exit 0; fi
+if [[ $1 == reload && -e $root/suppress ]]; then
+  # Simulate a read followed by a dropped apply. A file event alone must fail.
+  cat "$root/server/config.yaml" >/dev/null
+  exit 0
+fi
+if [[ $1 == reload && -e $root/dropped ]]; then exit 0; fi
 exec /usr/bin/systemctl "${@:1:$#-1}" "$unit"
 EOF
 chmod +x "$root/systemctl"
@@ -154,6 +159,11 @@ write_mihomo_config
 save_info
 custom trap
 start
+touch "$root/dropped"
+sync_connection >"$root/output"
+grep -q 同步失败 "$root/output"
+rm "$root/dropped"
+echo "PASS dropped routing-only reload rejected"
 sync_connection >"$root/output"
 grep -q 同步成功 "$root/output"
 echo "PASS SS route-only sync MATCH,trap"
@@ -237,10 +247,32 @@ sync_connection >output
 grep -q 同步失败 output
 cmp -s "$INFO_FILE" before
 rm suppress
+(
+  export scenario=live-retry
+  rm -f injected
+  python3() { command python3 -IB "$repo/tests/connection-fixture.py" "${@:3}"; }
+  connection_menu <<<$'1\n0' >view
+  [[ -e injected && $(<view) == *"$PUBLIC_KEY"* && $(<view) != *"$PRIVATE_KEY"* ]]
+  grep -q 上次保存 view
+  grep -q 同步失败 view
+  cmp -s "$INFO_FILE" before
+)
 apply 'VLESS RFC 7748 key only after dropped reload, MATCH,REJECT'
 [[ $PUBLIC_KEY == "$expected" ]]
 load_info
 [[ $PUBLIC_KEY == "$expected" ]]
+connection_menu <<<0 >view
+[[ $(<view) == *"$expected"* && $(<view) != *"$PRIVATE_KEY"* ]]
+cp "$INFO_FILE" vector
+cp "$MIHOMO_CONF" valid
+sed -i 's/private-key:.*/private-key: invalid/' "$MIHOMO_CONF"
+connection_menu <<<$'1\n0' >view
+grep -q 同步失败 view
+grep -q 上次保存 view
+[[ $(<view) == *"$expected"* && $(<view) != *"$PRIVATE_KEY"* ]]
+cmp -s "$INFO_FILE" vector
+cp valid "$MIHOMO_CONF"
+echo "PASS RFC 7748 exact public key, failed save, retry, reopen and invalid key, no private key displayed"
 python3 - "$MIHOMO_CONF" <<'PY'
 import pathlib, sys, uuid, yaml
 p = pathlib.Path(sys.argv[1])

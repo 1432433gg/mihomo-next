@@ -30,6 +30,7 @@ def run(*cmd, **options):
             require(mode != "stopped")
         if cmd[1] == "reload":
             require(mode != "reload-error")
+            cfg.read_bytes()
             if mode.startswith("port-"):
                 applied.touch()
         return b"123"

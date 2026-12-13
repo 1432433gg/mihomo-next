@@ -5,7 +5,7 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 source "$repo/install.sh"
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
-trap 'echo "FAIL binary fixture line $LINENO" >&2' ERR
+trap 'echo "FAIL binary fixture line $LINENO" >&2; if [[ -f trace ]]; then tail -6 trace; fi' ERR
 cd "$root"
 export root
 STATE_DIR=$root/state
@@ -25,9 +25,9 @@ load_info
 PROXY=vless READER_PUBLIC_PORT=443 VLESS_PORT=443 DOMAIN=example.invalid READER_VERSION=latest
 UUID=$(new_uuid)
 PRIVATE_KEY=fixture PUBLIC_KEY=fixture
-save_info
 write_mihomo_config
 write_caddy_config
+save_info
 sed -i 's/MATCH,DIRECT/MATCH,REJECT/' "$MIHOMO_CONF"
 sed -i 's/"persist": false/"persist": false, "custom": true/' "$CADDY_CONF"
 echo unchanged >"$CADDY_XDG/marker"

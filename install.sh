@@ -2037,6 +2037,8 @@ connection_data() {
   python3 -IB - "$1" "$INFO_FILE" "$MIHOMO_CONF" "$CADDY_CONF" "$MIHOMO_BIN" \
     "$CADDY_TLS_PORT" "$READER_PORT" "$DEFAULT_SS_CIPHER" <<'PYTHON'
 import base64
+import ctypes
+import select
 import json
 import os
 import re
@@ -2303,6 +2305,22 @@ def local_probe(settings):
             client.wait(timeout=2)
 
 
+def reload_service():
+    # An unchanged listener alone cannot distinguish a routing-only reload
+    # from a lost SIGHUP. Observe the config read, then authenticate.
+    libc = ctypes.CDLL(None)
+    fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+    require(fd >= 0)
+    try:
+        require(libc.inotify_add_watch(fd, os.fsencode(config), 0x10) >= 0)  # IN_CLOSE_NOWRITE
+        run("systemctl", "reload", "mihomo", timeout=10)
+        require(select.select([fd], [], [], 5)[0])
+        event = os.read(fd, 4096)
+        require(int.from_bytes(event[4:8], sys.byteorder) & 0x10)
+    finally:
+        os.close(fd)
+
+
 def verify(pid, changes):
     port = changes.get("SS_PORT") or changes["VLESS_PORT"]
     udp = changes.get("SS_UDP") == "true"
@@ -2415,7 +2433,7 @@ def main():
     run(binary, "-t", "-d", str(config.parent), timeout=15)
     unchanged()
     require(pid == service_pid())
-    run("systemctl", "reload", "mihomo", timeout=10)
+    reload_service()
     verify(pid, changes)
     stored.update(changes)
     data = "".join(k + "=" + v + "\n" for k, v in stored.items()).encode()
