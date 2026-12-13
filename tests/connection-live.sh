@@ -19,6 +19,7 @@ cleanup() {
   rm -f "$unit_file"
   /usr/bin/systemctl daemon-reload
   if [[ -n ${caddy_pid:-} ]]; then kill "$caddy_pid" || :; fi
+  if [[ -n ${watcher:-} ]]; then kill "$watcher" 2>/dev/null || :; fi
   rm -rf "$root"
 }
 trap cleanup EXIT
@@ -121,13 +122,41 @@ retry_port() (
   connection_data compare
   echo "PASS R1 live $kind 16666 -> 17777, first write failed, two reloads, same PID, verified retry, clean reopen"
 )
+# Fail if the authenticated control exchange enters the user's proxy.
+python3 - "$root" <<'PY' &
+import socket, pathlib, sys, select
+root = pathlib.Path(sys.argv[1])
+tcp, udp = socket.socket(), socket.socket(type=socket.SOCK_DGRAM)
+for s in (tcp, udp):
+    s.bind(("127.0.0.1", 19876))
+tcp.listen()
+(root / "watching").touch()
+select.select([tcp, udp], [], [])
+(root / "leak").touch()
+PY
+watcher=$!
+custom() {
+  sed -i '/^rules:/,$d' "$MIHOMO_CONF"
+  cat >>"$MIHOMO_CONF" <<'YAML'
+dns: {enable: false}
+proxies:
+  - {type: socks5, name: trap, server: 127.0.0.1, port: 19876, udp: true}
+rules:
+  - DOMAIN,example.invalid,REJECT
+YAML
+  echo "  - MATCH,$1" >>"$MIHOMO_CONF"
+}
 load_info
 PROXY=ss
 SS_PORT=16666
 SS_PASSWORD=$(new_ss_password)
 write_mihomo_config
 save_info
+custom trap
 start
+sync_connection >"$root/output"
+grep -q 同步成功 "$root/output"
+echo "PASS SS route-only sync MATCH,trap"
 # No configuration values are passed in process arguments.
 rotate() {
   python3 - "$MIHOMO_CONF" "$1" <<'PY'
@@ -188,7 +217,30 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyou
 jq '.apps.tls = {"certificates":{"load_files":[{"certificate":"cert.pem","key":"key.pem"}]}} | .apps.http.servers.reader.automatic_https.disable_certificates=true' caddy.json >local.json
 caddy run --config local.json >/dev/null 2>&1 &
 caddy_pid=$!
+custom REJECT
 start
+# RFC 7748 Alice, independent expected public key.
+expected=$(python3 - "$MIHOMO_CONF" <<'PY'
+import base64, sys, pathlib, yaml
+def encode(x):
+    return base64.urlsafe_b64encode(bytes.fromhex(x)).decode().rstrip("=")
+path = pathlib.Path(sys.argv[1])
+doc = yaml.safe_load(path.read_bytes())
+doc["listeners"][0]["reality-config"]["private-key"] = encode("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+path.write_text(yaml.safe_dump(doc))
+print(encode("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"))
+PY
+)
+cp "$INFO_FILE" before
+touch suppress
+sync_connection >output
+grep -q 同步失败 output
+cmp -s "$INFO_FILE" before
+rm suppress
+apply 'VLESS RFC 7748 key only after dropped reload, MATCH,REJECT'
+[[ $PUBLIC_KEY == "$expected" ]]
+load_info
+[[ $PUBLIC_KEY == "$expected" ]]
 python3 - "$MIHOMO_CONF" <<'PY'
 import pathlib, sys, uuid, yaml
 p = pathlib.Path(sys.argv[1])
@@ -233,3 +285,7 @@ save_info
 connection_data compare
 kill -0 "$caddy_pid"
 echo 'PASS VLESS management preserves synced fields, Caddy unchanged'
+
+[[ -e watching && ! -e leak ]]
+kill -0 "$watcher"
+echo 'PASS loopback only, no TCP or UDP at the configured proxy, SS UDP owner + isolated payload'

@@ -7,7 +7,7 @@
 #   wget -N https://raw.githubusercontent.com/1432433gg/mihomo-next/main/install.sh && chmod +x install.sh && ./install.sh
 #
 
-SCRIPT_VERSION="1.2.1"
+SCRIPT_VERSION="1.2.2"
 
 # ─── 路径 ───
 STATE_DIR=/etc/mihomo-next
@@ -1912,26 +1912,42 @@ def fields(raw):
     return result
 
 
-# Compose scalar nodes as strings, including digit-only short IDs. Refuse
-# duplicate keys, tags, anchors and aliases instead of guessing their meaning.
-def parse(text):
+# Only descend into the managed listener. Do not expand a routing alias graph.
+def mapping(node):
+    require(isinstance(node, yaml.MappingNode))
+    result = {}
+    for key, value in node.value:
+        require(isinstance(key, yaml.ScalarNode) and key.value not in result and key.value != "<<")
+        result[key.value] = value
+    return result
+
+
+def parse(text, saved):
+    tree = yaml.compose(text, Loader=yaml.SafeLoader)
+    listeners = mapping(tree)["listeners"]
+    require(isinstance(listeners, yaml.SequenceNode))
     for event in yaml.parse(text, Loader=yaml.SafeLoader):
-        require(not getattr(event, "anchor", None) and not getattr(event, "tag", None))
+        require(not getattr(event, "tag", None))
+        if getattr(event, "anchor", None):
+            # Reject aliases in either direction across the edit boundary.
+            require(not listeners.start_mark.index <= event.start_mark.index < listeners.end_mark.index)
 
     def unpack(node):
         if isinstance(node, yaml.ScalarNode):
             return node.value
         if isinstance(node, yaml.SequenceNode):
             return [unpack(child) for child in node.value]
-        require(isinstance(node, yaml.MappingNode))
-        result = {}
-        for key, value in node.value:
-            require(isinstance(key, yaml.ScalarNode) and key.value not in result)
-            result[key.value] = unpack(value)
-        return result
+        return {k: unpack(v) for k, v in mapping(node).items()}
 
-    tree = yaml.compose(text, Loader=yaml.SafeLoader)
-    return tree, unpack(tree)
+    name = "ss-in" if saved["PROXY"] == "ss" else "vless-reality-in"
+    matches = []
+    for node in listeners.value:
+        entry = mapping(node)
+        require(isinstance(entry["name"], yaml.ScalarNode) and "port" in entry)
+        if entry["name"].value == name:
+            matches.append(node)
+    item = one(matches)
+    return item, unpack(item)
 
 
 def one(items):
@@ -1947,12 +1963,7 @@ def public_key(private):
     return base64.urlsafe_b64encode(key.public_bytes(Encoding.Raw, PublicFormat.Raw)).decode().rstrip("=")
 
 
-def connection(doc, saved):
-    # A local test must never use someone else's outbound proxy or DNS rules.
-    require(set(doc) <= {"log-level", "mode", "ipv6", "listeners", "rules"})
-    require(doc.get("mode", "rule") == "rule" and doc["ipv6"].lower() == "false")
-    require(doc["rules"] == ["MATCH,DIRECT"])
-    item = one(doc["listeners"])
+def connection(item, saved):
     port = item["port"]
     require(re.fullmatch("[1-9][0-9]{0,4}", port) and int(port) <= 65535)
     require(port not in ("80", reader, fallback) and item["listen"] == "0.0.0.0")
@@ -2047,17 +2058,30 @@ def local_probe(settings):
         proxy["reality-opts"] = {"public-key": settings["PUBLIC_KEY"], "short-id": settings["SHORT_ID"]}
 
     with tempfile.TemporaryDirectory(dir=str(record.parent)) as directory, ExitStack() as stack:
-        target = test_socket(stack, socket.SOCK_STREAM)
-        target.listen(1)
+        # The sing inbound handles its reserved mux destination after
+        # authentication and before routing. A Yamux PING opens no streams.
         local = test_socket(stack, socket.SOCK_STREAM)
-        tunnels = [dict(network=["tcp"], address=endpoint(local), target=endpoint(target), proxy="verify")]
+        tunnels = [dict(network=["tcp"], address=endpoint(local),
+                        target="sp.mux.sing-box.arpa:444", proxy="verify")]
+        client_config = {"log-level": "silent", "mode": "rule", "proxies": [proxy], "tunnels": tunnels}
         udp = settings.get("SS_UDP") == "true"
         if udp:
+            # The live SS listener shares one key across TCP/UDP. Check its
+            # UDP owner separately. Exercise UDP payloads only on a private
+            # loopback copy, since a live datagram would enter user routing.
             sink = test_socket(stack, socket.SOCK_DGRAM)
             relay = test_socket(stack, socket.SOCK_DGRAM)
-            tunnels.append(dict(network=["udp"], address=endpoint(relay), target=endpoint(sink), proxy="verify"))
+            test = test_socket(stack, socket.SOCK_DGRAM)
+            test_port = test.getsockname()[1]
+            require(test_port != proxy["port"])
+            client_config["listeners"] = [dict(type="shadowsocks", name="local-ss",
+                listen="127.0.0.1", port=test_port, udp=True, cipher=proxy["cipher"],
+                password=proxy["password"])]
+            client_config["rules"] = ["MATCH,DIRECT"]
+            client_config["proxies"].append(dict(proxy, name="private", port=test_port))
+            tunnels.append(dict(network=["udp"], address=endpoint(relay), target=endpoint(sink), proxy="private"))
+            test.close()
             relay.close()
-        client_config = {"log-level": "silent", "mode": "rule", "proxies": [proxy], "tunnels": tunnels}
         (Path(directory) / "config.yaml").write_text(json.dumps(client_config))
         address = local.getsockname()
         local.close()
@@ -2073,14 +2097,13 @@ def local_probe(settings):
                     time.sleep(0.05)
             else:
                 return False
-            nonce = os.urandom(32)
-            stream.sendall(nonce)
-            peer = stack.enter_context(target.accept()[0])
-            peer.settimeout(1.5)
-            require(peer.recv(len(nonce), socket.MSG_WAITALL) == nonce)
-            peer.sendall(nonce)
-            require(stream.recv(len(nonce), socket.MSG_WAITALL) == nonce)
+            nonce = os.urandom(4)
+            # sing-mux version 0, protocol 1, Yamux v0 PING/SYN on stream 0.
+            stream.sendall(b"\x00\x01\x00\x02\x00\x01" + bytes(4) + nonce)
+            expected = b"\x00\x02\x00\x02" + bytes(4) + nonce
+            require(stream.recv(12, socket.MSG_WAITALL) == expected)
             if udp:
+                nonce = os.urandom(32)
                 source = test_socket(stack, socket.SOCK_DGRAM)
                 source.sendto(nonce, ("127.0.0.1", int(tunnels[1]["address"].split(":")[1])))
                 data, remote = sink.recvfrom(64)
@@ -2130,8 +2153,7 @@ def patch(tree, text, settings):
     # Management may change only the requested scalars in a synced file.
     # Slice by parser offsets so comments, spelling and unrelated fields survive.
     port, credential = os.fdopen(3).read().splitlines()
-    item = one(dict((k.value, v) for k, v in tree.value)["listeners"].value)
-    nodes = {k.value: v for k, v in item.value}
+    nodes = mapping(tree)
     if "SS_PORT" in settings:
         pkey, ckey, target = "SS_PORT", "SS_PASSWORD", nodes["password"]
     else:
@@ -2173,7 +2195,7 @@ def main():
     saved["VLESS_SNI"] = saved.get("VLESS_SNI") or saved.get("DOMAIN", "")
     saved.setdefault("SHORT_ID", "")
     text = contents.decode()
-    tree, doc = parse(text)
+    tree, doc = parse(text, saved)
     changes = connection(doc, saved)
     redirect = None
 
@@ -2186,13 +2208,13 @@ def main():
         require(all(saved.get(k) == v for k, v in changes.items()))
         if action == "patch":
             edited, expected = patch(tree, text, changes)
-            require(connection(parse(edited.decode())[1], saved) == expected)
+            require(connection(parse(edited.decode(), saved)[1], saved) == expected)
             if contents != edited:
                 replace(config, edited, unchanged)
         return
 
     require(action == "sync")
-    if "VLESS_PORT" in changes and changes["VLESS_PORT"] != saved["VLESS_PORT"]:
+    if "VLESS_PORT" in changes:
         redirect = redirect_matches(saved, changes["VLESS_PORT"])
     pid = service_pid()
     port_key = "SS_PORT" if "SS_PORT" in changes else "VLESS_PORT"
@@ -2235,6 +2257,7 @@ connection_menu() {
     echo
     if [[ -n $PROXY ]] && ! connection_data compare >/dev/null 2>&1; then
       echo -e "${Yellow}[提示] 配置已变更，请同步。${Font}"
+      echo "以下为上次保存的信息"
       echo
     fi
     show_info sections
@@ -2331,7 +2354,7 @@ menu() (
     show_menu
     read -rp "请输入数字：" choice || return 0
     if [[ $choice =~ ^[1-6]$ && -e $STATE_DIR/info.conf ]]; then
-      print_error "这是旧版本的安装，请重装系统后再使用 1.2.1"
+      print_error "这是旧版本的安装，请重装系统后再使用 1.2.2"
       return 1
     fi
     case $choice in
