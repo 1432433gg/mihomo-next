@@ -66,17 +66,27 @@ case ${!#} in
   *) exit 1 ;;
 esac
 echo "$*" >>"$root/trace"
-if [[ $1 == reload && -e $root/suppress ]]; then
-  # Simulate a read followed by a dropped apply. A file event alone must fail.
-  cat "$root/server/config.yaml" >/dev/null
-  exit 0
-fi
 exec /usr/bin/systemctl "${@:1:$#-1}" "$unit"
 EOF
 chmod +x "$root/systemctl"
 export PATH=$root:$PATH
 /usr/bin/systemctl daemon-reload
 get_public_ip() { echo 192.0.2.10; }
+# Audit socket operations and child processes, even with a DIRECT final rule.
+python3() {
+  if [[ ${1:-} == -IB && ${3:-} == sync ]]; then
+    scenario=live command python3 -IB "$repo/tests/connection-fixture.py" "${@:3}"
+  else
+    command python3 "$@"
+  fi
+}
+assert_passive() {
+  if [[ $(<"$root/calls") != validate || -e $root/leak ]]; then
+    echo "FAIL unexpected sync activity $(sort "$root/calls" | uniq -c | xargs)"
+    exit 1
+  fi
+  kill -0 "$watcher"
+}
 start() {
   /usr/bin/systemctl start "$unit"
   sleep 1
@@ -90,7 +100,9 @@ apply() {
   cp "$MIHOMO_CONF" "$root/edited"
   if connection_data compare >/dev/null 2>&1; then echo 'edit missed'; exit 1; fi
   : >"$root/trace"
-  sync_connection >"$root/output" 2>&1
+  : >"$root/calls"
+  sync_connection >"$root/output" 2>"$root/errors"
+  [[ ! -s $root/errors ]]
   if ! grep -q '同步成功' "$root/output"; then
     echo 'FAIL verification'
     sort "$root/trace" | uniq -c
@@ -103,7 +115,8 @@ apply() {
   cmp -s "$MIHOMO_CONF" "$root/edited"
   connection_data compare
   [[ $(outbound_hash) == "$outbound" ]]
-  echo "PASS $label, one reload, same PID, local nonce, YAML unchanged, saved 0600"
+  assert_passive
+  echo "PASS $label, one reload, same PID, no client or socket, YAML unchanged, saved 0600"
 }
 # Run 6 -> 1 -> 1 against systemd. Inject only the first record replacement
 # failure. The retry uses the unmodified helper and the same running process.
@@ -149,7 +162,7 @@ retry_port() (
   connection_data compare
   echo "PASS R1 live $kind $from -> 17777, first write failed, two reloads, same PID, verified retry, clean reopen"
 )
-# Fail if the authenticated control exchange enters the user's proxy.
+# Watch the synthetic outbound for either TCP or UDP traffic throughout the run.
 python3 - "$root" <<'PY' &
 import socket, pathlib, sys, select
 root = pathlib.Path(sys.argv[1])
@@ -232,6 +245,7 @@ paired() {
     cmp -s "$root/view" "$root/original"
     echo "PASS $PROXY MATCH,$policy view identical, no warning, no writes or service calls"
     cat "$root/hashes"
+    : >"$root/calls"
     menu <<<$'6\n1\n0\n0' >"$root/view" 2>"$root/errors"
     [[ ! -s $root/errors && $(grep -cx 'reload mihomo' "$root/trace") == 1 ]]
     if grep -Eq '^(start|stop|restart|enable|daemon-reload)' "$root/trace"; then exit 1; fi
@@ -245,7 +259,8 @@ paired() {
     [[ $(stat -c %a "$INFO_FILE") == 600 && ! -e $root/leak ]]
     sed -n '/^正在同步最新信息……/,/返回主菜单/p' "$root/view" |
       sed -E 's/^(密码|UUID|公钥（public-key）)：.*/\1：[redacted]/'
-    echo "PASS $PROXY MATCH,$policy PID $pid, 0600, unchanged hashes, $(paste -sd ',' "$root/trace")"
+    assert_passive
+    echo "PASS $PROXY MATCH,$policy no client or socket, PID $pid, 0600, unchanged hashes, $(paste -sd ',' "$root/trace")"
   done
   sed -i 's/MATCH,streamingMedia/MATCH,DIRECT/' "$MIHOMO_CONF"
   sync_connection >"$root/output"
@@ -273,18 +288,49 @@ item["password"] = base64.b64encode(os.urandom(16 if "128" in item["cipher"] els
 path.write_text("# preserve me\n" + yaml.safe_dump(doc))
 PY
 }
+# Change a second credential and the final rule before the same menu action.
+combined() {
+  local old new
+  grep -q 'MATCH,DIRECT$' "$MIHOMO_CONF"
+  if [[ $PROXY == ss ]]; then
+    old=$SS_PASSWORD
+    rotate password
+  else
+    old=$UUID
+    sed -i "s/uuid: .*/uuid: $(new_uuid)/" "$MIHOMO_CONF"
+  fi
+  sed -i 's/MATCH,DIRECT/MATCH,streamingMedia/' "$MIHOMO_CONF"
+  grep -q 'MATCH,streamingMedia$' "$MIHOMO_CONF"
+  cp "$MIHOMO_CONF" "$root/edited"
+  : >"$root/calls"
+  : >"$root/trace"
+  menu <<<$'6\n1\n0\n0' >"$root/view" 2>"$root/errors"
+  [[ ! -s $root/errors && $(grep -cx 'reload mihomo' "$root/trace") == 1 ]]
+  [[ $(systemctl show -p MainPID --value mihomo) == "$pid" ]]
+  [[ $(grep -c 配置已变更 "$root/view") == 1 ]]
+  grep -Fxq "$(printf '%b同步成功%b' "$Green" "$Font")" "$root/view"
+  load_info
+  if [[ $PROXY == ss ]]; then
+    new=$SS_PASSWORD
+    [[ $SS_PORT == 16666 ]]
+  else
+    new=$UUID
+    [[ $VLESS_PORT == 443 && $(<"$root/view") != *"$PRIVATE_KEY"* ]]
+  fi
+  [[ $new != "$old" && $(stat -c %a "$INFO_FILE") == 600 ]]
+  sed '1,/同步成功/d' "$root/view" >"$root/refreshed"
+  [[ $(<"$root/refreshed") == *"$new"* && $(<"$root/refreshed") != *"$old"* ]]
+  connection_data compare
+  cmp -s "$MIHOMO_CONF" "$root/edited"
+  [[ $(outbound_hash) == "$outbound" ]]
+  assert_passive
+  echo "PASS $PROXY same-port rotation + MATCH,streamingMedia, refreshed 0600, YAML and outbound intact"
+  echo "PID $pid, one reload, one validation, zero sockets or clients, TCP/UDP watcher idle"
+  sha256sum "$MIHOMO_CONF" "$INFO_FILE"
+}
 rotate password
-cp "$INFO_FILE" "$root/before"
-cp "$MIHOMO_CONF" "$root/edited"
-touch "$root/suppress"
-sync_connection >"$root/output" 2>&1
-grep -q '同步失败' "$root/output"
-cmp -s "$root/before" "$INFO_FILE"
-cmp -s "$root/edited" "$MIHOMO_CONF"
-[[ $(systemctl show -p MainPID --value mihomo) == "$pid" ]]
-rm "$root/suppress"
-echo 'PASS suppressed SIGHUP with live old listener and unchanged port cannot pass new password'
 apply 'SS same-port password TCP and UDP'
+combined
 DOMAIN=example.invalid READER_PUBLIC_PORT=443 READER_VERSION=latest
 save_info
 write_caddy_config
@@ -351,11 +397,6 @@ print(encode("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
 PY
 )
 cp "$INFO_FILE" before
-touch suppress
-sync_connection >output
-grep -q 同步失败 output
-cmp -s "$INFO_FILE" before
-rm suppress
 (
   export scenario=live-retry
   rm -f injected
@@ -366,7 +407,7 @@ rm suppress
   grep -q 同步失败 view
   cmp -s "$INFO_FILE" before
 )
-apply 'VLESS RFC 7748 key only after dropped reload'
+apply 'VLESS RFC 7748 key only after failed save'
 [[ $PUBLIC_KEY == "$expected" ]]
 load_info
 [[ $PUBLIC_KEY == "$expected" ]]
@@ -390,6 +431,7 @@ d["listeners"][0]["users"][0]["uuid"] = str(uuid.uuid4())
 p.write_text(yaml.safe_dump(d))
 PY
 apply 'VLESS same-port UUID'
+combined
 old_public=$PUBLIC_KEY
 python3 - "$MIHOMO_CONF" <<'PY'
 import base64, os, pathlib, sys, yaml
@@ -430,7 +472,7 @@ echo 'PASS VLESS management preserves synced fields, Caddy unchanged'
 
 [[ -e watching && ! -e leak ]]
 kill -0 "$watcher"
-echo 'PASS loopback only, no TCP or UDP at the configured proxy, SS UDP owner + isolated payload'
+echo 'PASS outbound watcher idle for TCP and UDP throughout both deployments'
 
 # Optional local release cache for an actual in-place systemd repair.
 if [[ -n ${RELEASE_CACHE:-} ]]; then

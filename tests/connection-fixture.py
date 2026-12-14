@@ -92,7 +92,21 @@ if ns["action"] == "sync" and mode in ("port-retry", "live-retry"):
 
     os.replace = fail_once
 
-if ns["action"] == "sync" and mode != "live-retry":
+if ns["action"] == "sync" and mode in ("live", "live-retry"):
+    # Observe the real helper without intercepting any service calls. Do not
+    # record argv or payloads. Only the installed validator may launch Mihomo.
+    def audit(event, args):
+        if event.startswith("socket."):
+            trace("socket")
+        elif event == "subprocess.Popen":
+            cmd = args[1]
+            if list(cmd) == [ns["binary"], "-t", "-d", str(cfg.parent)]:
+                trace("validate")
+            elif cmd[0] not in ("systemctl", "ss"):
+                trace("unexpected-client")
+
+    sys.addaudithook(audit)
+elif ns["action"] == "sync":
     print("suppressed stdout")
     print("suppressed stderr", file=sys.stderr)
     # Only the isolated systemd suite can prove a real reload and live auth.
