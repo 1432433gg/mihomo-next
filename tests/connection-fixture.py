@@ -32,7 +32,11 @@ def run(*cmd, **options):
         if cmd[1] == "show" and mode == "changed-pid" and tcp_checks:
             return b"456"
         if cmd[1] == "reload":
-            require(mode != "reload-error")
+            if mode == "reload-once" and not (root / "injected").exists():
+                (root / "injected").touch()
+                raise ns["sp"].CalledProcessError(1, cmd)
+            if mode == "reload-error":
+                raise ns["sp"].CalledProcessError(1, cmd)
             if mode == "reload-timeout":
                 require(options["timeout"] == 10)
                 raise ns["sp"].TimeoutExpired(cmd, options["timeout"])

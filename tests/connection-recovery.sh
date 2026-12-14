@@ -29,6 +29,7 @@ sleep() { :; }
 python3() {
   if [[ $3 == sync && -e injected ]]; then
     cmp -s before "$INFO_FILE" || return 1
+    if [[ $scenario == reload-once ]]; then cmp -s edited "$MIHOMO_CONF" || return 1; fi
     echo preserved >>calls
   fi
   command python3 -IB "$repo/tests/connection-fixture.py" "${@:3}"
@@ -68,6 +69,59 @@ PY
 }
 # Keep both protocols on their original port for the injected failures.
 export fixture_port=16666
+# Check each refresh separately. The retry must see the unmodified files.
+display_failed=0
+for kind in ss vless; do
+  for edit in unchanged routing credential; do
+    reset_state "$kind"
+    changed=0
+    case $edit in
+      routing) sed -i 's/MATCH,DIRECT/MATCH,REJECT/' "$MIHOMO_CONF" ;;
+      credential)
+        changed=1
+        if [[ $kind == ss ]]; then
+          sed -i "s|password: .*|password: \"$(new_ss_password)\"|" "$MIHOMO_CONF"
+        else
+          sed -i "s/uuid: .*/uuid: $(new_uuid)/" "$MIHOMO_CONF"
+        fi ;;
+    esac
+    cp "$MIHOMO_CONF" edited
+    scenario=reload-once
+    launch $'6\n1\n1\n0\n0'
+    [[ ! -s errors && ! -s services && $(stat -c %a "$INFO_FILE") == 600 ]]
+    [[ $(grep -cx validate calls) == 2 && $(grep -cx reload calls) == 2 ]]
+    grep -qx preserved calls
+    cmp -s edited "$MIHOMO_CONF"
+    connection_data compare
+    printf '正在同步最新信息……\n%b同步失败%b\n正在同步最新信息……\n%b同步成功%b\n' \
+      "$Red" "$Font" "$Green" "$Font" >expected
+    grep -A1 -x '正在同步最新信息……' --no-group-separator view | cmp -s expected -
+    echo "AC-06 $kind $edit, failed reload then retry, files preserved, stderr empty"
+    if ! awk -v changed="$changed" '
+      /^—————— 查看 Connection / {page++}
+      /配置已变更/ {warnings[page]++}
+      /^以下为上次保存的信息$/ {labels[page]++; if (details[page]) bad=1}
+      /^端口：/ {details[page]++}
+      END {
+        for (i=1; i<=3; i++) {
+          printf "  %s warning=%d saved-label=%d\n", (i==1?"initial":i==2?"failed":"retry"), warnings[i], labels[i]
+          if (warnings[i]+0 != (i<3 && changed) || labels[i]+0 != (i==2 || (i==1 && changed)) || details[i]!=1) bad=1
+        }
+        exit (bad || page!=3)
+      }' view; then
+      echo "FAIL AC-06 $kind $edit display"
+      display_failed=1
+    fi
+    # Leave after another failure. Reopening in the same process must be clean.
+    rm -f injected
+    scenario=reload-error
+    launch $'6\n1\n0\n6\n0\n0'
+    [[ ! -s errors && $(grep -c '查看 Connection —' view) == 3 ]]
+    grep -q 同步失败 view
+    awk '/^—————— 查看 Connection / {page++} page==3 && /上次保存|配置已变更/ {exit 1}' view
+  done
+done
+(( display_failed == 0 )) || exit 1
 for kind in ss vless; do
   reset_state "$kind"
   cp "$MIHOMO_CONF" valid
