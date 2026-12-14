@@ -66,6 +66,43 @@ PY
   save_info
   cp "$INFO_FILE" before
 }
+# Keep both protocols on their original port for the injected failures.
+export fixture_port=16666
+for kind in ss vless; do
+  reset_state "$kind"
+  cp "$MIHOMO_CONF" valid
+  for scenario in malformed ambiguous stopped bad-check reload-error other-owner concurrent; do
+    cp valid "$MIHOMO_CONF"
+    : >calls
+    if [[ $kind == ss ]]; then
+      sed -i "s/password: .*/password: \"$(new_ss_password)\"/" "$MIHOMO_CONF"
+    else
+      sed -i "s/uuid: .*/uuid: $(new_uuid)/" "$MIHOMO_CONF"
+    fi
+    case $scenario in
+      malformed) echo 'invalid: [' >>"$MIHOMO_CONF" ;;
+      ambiguous) sed -i "/^rules:/i\\  - {name: $(awk '/^  - name:/ {print $3}' "$MIHOMO_CONF"), port: 18888}" "$MIHOMO_CONF" ;;
+    esac
+    cp "$MIHOMO_CONF" expected
+    if [[ $scenario == concurrent ]]; then echo '# concurrent edit' >>expected; fi
+    launch $'6\n1\n0\n0'
+    [[ ! -s errors && ! -s services && $(stat -c %a "$INFO_FILE") == 600 ]]
+    grep -Fxq "$(printf '%b同步失败%b' "$Red" "$Font")" view
+    [[ $(grep -c 上次保存 view) == 2 ]]
+    cmp -s expected "$MIHOMO_CONF"
+    cmp -s before "$INFO_FILE"
+    case $scenario in
+      malformed|ambiguous) [[ ! -s calls ]] ;;
+      stopped) [[ $(<calls) == is-active ]] ;;
+      bad-check) [[ $(tail -1 calls) == validate ]] ;;
+      reload-error) [[ $(tail -1 calls) == reload ]] ;;
+      other-owner) grep -qx -- '-t' calls; if grep -qx probe calls; then exit 1; fi ;;
+      concurrent) grep -qx probe calls ;;
+    esac
+    echo "PASS simulated $kind $scenario, saved 0600, calls $(sort calls | uniq -c | xargs)"
+    sha256sum "$INFO_FILE" "$MIHOMO_CONF"
+  done
+done
 failed=0
 for kind in ss vless; do
   reset_state "$kind"

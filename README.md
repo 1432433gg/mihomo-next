@@ -1,4 +1,4 @@
-# Mihomo Next 1.2.2
+# Mihomo Next 1.2.3
 
 支持 Debian 10 及以上、Ubuntu 20.04 及以上，架构为 amd64 或 arm64。请用 root 运行。
 
@@ -44,15 +44,15 @@ wget -N https://raw.githubusercontent.com/1432433gg/mihomo-next/main/install.sh 
 
 ### 同步连接信息
 
-可自定义 Mihomo 的 DNS、代理、策略组、提供方和路由规则。仅修改路由不会触发连接变更提示。保留原监听器名称、类型和监听地址，VLESS 仅支持单用户。
+SS 和 VLESS 都可在手动编辑 `/etc/mihomo/config.yaml` 后选择 **6 → 1**。脚本校验完整配置，重载 Mihomo，检查监听器并保存连接信息。同步成功不代表每条路由都已生效。
 
-手动编辑 `/etc/mihomo/config.yaml` 后，选择 **6 → 1** 校验并重载。仅查看不会写入文件或重载服务。若同步失败，页面仍显示上次保存的值，重载可能已生效。检查配置和服务后可重试。单独部署 Reader 时无需同步。
+仅查看不会写入文件或重载服务。只改路由、DNS、嗅探或出站设置不会触发连接变更提示。同步失败时仍显示上次保存的值，重载可能已生效，请检查配置和服务后重试。单独部署 Reader 时无需同步。
 
-新安装通过本机 Unix 套接字核对生效的路由。旧配置仅改路由时，如无法确认重载，请在 YAML 顶层添加 `external-controller-unix: /etc/mihomo-next/mihomo.sock` 后重试。该接口可管理 Mihomo，请保持 `/etc/mihomo-next` 归 root 所有且权限为 `700`。
+请保留监听器名称、类型和监听地址。VLESS 仅支持单用户。
 
 - SS 支持端口、加密方式、密码和 UDP 开关。使用与算法匹配的 Base64 密钥。
 - VLESS 支持共用端口、UUID、流控、SNI、短 ID 和 Reality 私钥。公钥由私钥推导，私钥不会显示。
-- 请用菜单 4 修改 VLESS 共用端口，以保持 Caddy 跳转一致。Reality 必须直连本机 `127.0.0.1:8443`。旧配置使用自定义路由时，可在 `reality-config` 中指定 `proxy: DIRECT`。
+- 请用菜单 4 修改 VLESS 共用端口，以保持 Caddy 跳转一致。
 
 ## 配置与数据
 

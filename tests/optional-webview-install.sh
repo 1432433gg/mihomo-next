@@ -321,7 +321,7 @@ mkdir -p "$STATE_DIR"
 echo 'MODE=reality' >"$STATE_DIR/info.conf"
 for choice in 1 2 3 4 5 6; do
   unchanged "$choice"
-  has '这是旧版本的安装，请重装系统后再使用 1.2.2' "$root/output"
+  has '这是旧版本的安装，请重装系统后再使用 1.2.3' "$root/output"
 done
 capture legacy
 

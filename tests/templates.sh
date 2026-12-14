@@ -47,6 +47,30 @@ MIHOMO_CONF_DIR=$root/mihomo
 MIHOMO_CONF=$MIHOMO_CONF_DIR/config.yaml
 CADDY_XDG=$root
 CADDY_CONF=$root/caddy.json
+# Standalone downloads use the candidate's bytes in place of published main.
+for source in local standalone; do (
+  if [[ $source == standalone ]]; then
+    SCRIPT_DIR=$root/empty
+    TEMPLATE_DIR=$root/cache
+    mkdir "$SCRIPT_DIR"
+    wget() {
+      [[ $4 == -O && $6 == "$REPO_RAW"/mihomo/* ]]
+      cp "$repo/${6#"$REPO_RAW/"}" "$5"
+    }
+  fi
+  for PROXY in ss vless; do
+    SS_PORT=15555 VLESS_PORT=443
+    rm -f "$MIHOMO_CONF"
+    write_mihomo_config
+    [[ $(stat -c %a "$MIHOMO_CONF") == 600 ]]
+    if grep -Eq 'external-controller|^[[:space:]]*proxy:|\{\{' "$MIHOMO_CONF"; then exit 1; fi
+    grep -Fxq '  - MATCH,DIRECT' "$MIHOMO_CONF"
+    if [[ $PROXY == vless ]]; then grep -Fq 'dest: 127.0.0.1:8443' "$MIHOMO_CONF"; fi
+    if [[ ${VALIDATE_LIVE_TOOLS:-0} == 1 ]]; then check_mihomo_config; fi
+    echo "PASS $source $PROXY mode 0600"
+    sed -E 's/((private-key|password|uuid): ).*/\1[redacted]/' "$MIHOMO_CONF"
+  done
+); done
 for PROXY in ss vless ''; do
   for port in 443 15443; do
     SS_PORT=$port VLESS_PORT=$port READER_PUBLIC_PORT=$port

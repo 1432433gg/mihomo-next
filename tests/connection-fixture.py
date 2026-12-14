@@ -13,7 +13,7 @@ cfg = ns["config"]
 clock = 0
 calls = 0
 applied = root / "applied"
-port = "17777" if mode.startswith("port-") else "15555"
+port = "17777" if mode.startswith("port-") else os.environ.get("fixture_port", "15555")
 
 
 def trace(label):
@@ -96,9 +96,7 @@ if ns["action"] == "sync" and mode != "live-retry":
     print("suppressed stdout")
     print("suppressed stderr", file=sys.stderr)
     # Only the isolated systemd suite can prove a real reload and live auth.
-    def reload_fixture(pid, text, port, changed):
-        run("systemctl", "reload", "mihomo")
-    ns.update(run=run, local_probe=probe, reload_service=reload_fixture)
+    ns.update(run=run, local_probe=probe)
     ns["time"].monotonic = lambda: clock
     ns["time"].sleep = advance
     if mode == "save":

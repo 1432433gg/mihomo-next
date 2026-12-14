@@ -7,7 +7,7 @@
 #   wget -N https://raw.githubusercontent.com/1432433gg/mihomo-next/main/install.sh && chmod +x install.sh && ./install.sh
 #
 
-SCRIPT_VERSION="1.2.2"
+SCRIPT_VERSION="1.2.3"
 
 # ─── 路径 ───
 STATE_DIR=/etc/mihomo-next
@@ -709,10 +709,7 @@ write_mihomo_config() {
       DOMAIN="$DOMAIN" PORT="$VLESS_PORT" UUID="$UUID" PRIVATE_KEY="$PRIVATE_KEY" \
       CADDY_TLS_PORT="$CADDY_TLS_PORT" || return 1
   fi
-  # Mihomo creates its Unix socket with permissive mode. Keep it inside
-  # the root-only deployment directory. Never add a TCP control listener.
-  sed -i "1i external-controller-unix: $STATE_DIR/mihomo.sock" "$MIHOMO_CONF" &&
-    chmod 600 "$MIHOMO_CONF"
+  chmod 600 "$MIHOMO_CONF"
 }
 
 check_mihomo_config() {
@@ -2106,8 +2103,6 @@ connection_data() {
   python3 -IB - "$1" "$INFO_FILE" "$MIHOMO_CONF" "$CADDY_CONF" "$MIHOMO_BIN" \
     "$CADDY_TLS_PORT" "$READER_PORT" "$DEFAULT_SS_CIPHER" <<'PYTHON'
 import base64
-import http.client
-import struct
 import json
 import os
 import re
@@ -2239,25 +2234,6 @@ def connection(item, saved):
                 PUBLIC_KEY=public_key(private), VLESS_FLOW=flow, VLESS_SNI=sni, SHORT_ID=sid)
 
 
-def local_fallback(text, item):
-    # Reality dials the TLS fallback through Mihomo's inner tunnel before
-    # accepting VLESS. Never probe if that connection may use a user proxy.
-    proxy = item["reality-config"].get("proxy")
-    if proxy:
-        return proxy == "DIRECT"
-    root = mapping(yaml.compose(text, Loader=yaml.SafeLoader))
-    if "mode" in root and root["mode"].value != "rule":
-        return root["mode"].value == "direct"
-    rules = root["rules"].value
-    if not rules:
-        return False
-    first = [x.strip() for x in rules[0].value.split(",")]
-    return (first == ["MATCH", "DIRECT"] or
-            (first[:1] == ["IP-CIDR"] and first[1] in ("127.0.0.0/8", "127.0.0.1/32")
-             and first[2:] in (["DIRECT"], ["DIRECT", "no-resolve"])) or
-            first == ["DST-PORT", fallback, "DIRECT"])
-
-
 def redirect_matches(saved, port):
     data = read(caddy)
     servers = json.loads(data)["apps"]["http"]["servers"]
@@ -2374,105 +2350,15 @@ def local_probe(settings):
             client.wait(timeout=2)
 
 
-def active_rules(sock_path, pid):
-    # Never follow an HTTP redirect, send credentials or dial a TCP endpoint.
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-        conn.settimeout(1)
-        conn.connect(str(sock_path))
-        peer, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-        require(peer == pid and uid == 0)
-        conn.sendall(b"GET /rules HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        with http.client.HTTPResponse(conn) as response:
-            response.begin()
-            require(response.status == 200)
-            return json.loads(response.read(16 * 1024 * 1024))["rules"]
-
-
-def policy_matches(wanted, active):
-    if len(wanted) != len(active):
-        return False
-    for rule, current in zip(wanted, active):
-        # Read the adapter from the end, past nested logical predicates.
-        parts = [part.strip() for part in rule.split(",")]
-        while len(parts) > 3 and parts[-1] in ("no-resolve", "src"):
-            parts.pop()
-        if not parts or current.get("proxy") != parts[-1]:
-            return False
-        kind = rule.split(",", 1)[0].strip().upper().replace("-", "")
-        if kind in ("MATCH", "DOMAIN", "DOMAINKEYWORD", "DOMAINSUFFIX", "RULESET"):
-            if current["type"].upper() != kind:
-                return False
-            if kind != "MATCH" and current["payload"].lower() != parts[1].lower():
-                return False
-    return True
-
-
-def listener_sockets(pid):
-    # Legacy installations lack the private control socket. A newly bound
-    # service socket can still prove that a changed listener was installed.
-    rows = run("ss", "-Hlnpte", timeout=2).decode().splitlines()
-    return {m.group(1) for row in rows if "pid=%d," % pid in row
-            for m in [re.search(r"\bino:(\d+)", row)] if m}
-
-
-def reload_service(pid, text, port, changed):
-    root = mapping(yaml.compose(text, Loader=yaml.SafeLoader))
-    controller = root.get("external-controller-unix")
-    path = record.parent / "mihomo.sock"
-    private = controller is not None and controller.value == str(path)
-    with ExitStack() as stack:
-        if private:
-            parent = path.parent.stat()
-            require(parent.st_uid == 0 and not parent.st_mode & 0o077 and not path.parent.is_symlink())
-            expected = [rule.value for rule in root["rules"].value] if "rules" in root else []
-            previous = None
-            try:
-                # Pin the old inode to exclude name reuse during the reload.
-                fd = os.open(str(path), os.O_PATH | os.O_NOFOLLOW)
-            except FileNotFoundError:
-                pass
-            else:
-                stack.callback(os.close, fd)
-                previous = os.fstat(fd)
-                require(stat.S_ISSOCK(previous.st_mode))
-        else:
-            previous = listener_sockets(pid)
-
-        run("systemctl", "reload", "mihomo", timeout=10)
-        deadline = time.monotonic() + 8
-        while time.monotonic() < deadline:
-            require(service_pid() == pid)
-            try:
-                if private:
-                    # Mihomo rebinds the API after parsing, before dispatching
-                    # rules. Wait for both a new generation and its live table.
-                    now = path.lstat()
-                    if (stat.S_ISSOCK(now.st_mode) and
-                            (previous is None or not os.path.samestat(previous, now)) and
-                            policy_matches(expected, active_rules(path, pid)) and
-                            os.path.samestat(now, path.lstat())):
-                        return
-                elif changed:
-                    rows = run("ss", "-Hlnpte", "sport = :" + port, timeout=2).decode()
-                    inode = re.search(r"\bino:(\d+)", rows)
-                    if inode and inode.group(1) not in previous and "pid=%d," % pid in rows:
-                        return
-                else:
-                    break
-            except (OSError, http.client.HTTPException, ValueError):
-                pass
-            time.sleep(0.2)
-    raise ValueError("unconfirmed reload")
-
-
-def verify(pid, changes):
+def verify(pid, changes, changed):
     port = changes.get("SS_PORT") or changes["VLESS_PORT"]
     udp = changes.get("SS_UDP") == "true"
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
         require(service_pid() == pid)
         try:
-            if owns(pid, port, udp) and local_probe(changes):
+            # Routing-only reloads may keep the existing listener.
+            if owns(pid, port, udp) and (not changed or local_probe(changes)):
                 require(service_pid() == pid and owns(pid, port, udp))
                 return
         except (OSError, ValueError):
@@ -2553,8 +2439,9 @@ def main():
         if redirect is not None:
             require(read(caddy) == redirect)
 
+    changed = any(saved.get(k) != v for k, v in changes.items())
     if action in ("compare", "patch"):
-        require(all(saved.get(k) == v for k, v in changes.items()))
+        require(not changed)
         if action == "patch":
             edited, expected = patch(tree, text, changes)
             require(connection(parse(edited.decode(), saved)[1], saved) == expected)
@@ -2564,7 +2451,6 @@ def main():
 
     require(action == "sync")
     if "VLESS_PORT" in changes:
-        require(local_fallback(text, doc))
         redirect = redirect_matches(saved, changes["VLESS_PORT"])
     pid = service_pid()
     port_key = "SS_PORT" if "SS_PORT" in changes else "VLESS_PORT"
@@ -2577,9 +2463,9 @@ def main():
     run(binary, "-t", "-d", str(config.parent), timeout=15)
     unchanged()
     require(pid == service_pid())
-    reload_service(pid, text, port, any(saved.get(k) != v for k, v in changes.items()))
+    run("systemctl", "reload", "mihomo", timeout=10)
     unchanged()
-    verify(pid, changes)
+    verify(pid, changes, changed)
     stored.update(changes)
     data = "".join(k + "=" + v + "\n" for k, v in stored.items()).encode()
     replace(record, data, unchanged)
@@ -2705,7 +2591,7 @@ menu() (
     show_menu
     read -rp "请输入数字：" choice || return 0
     if [[ $choice =~ ^[1-6]$ && -e $STATE_DIR/info.conf ]]; then
-      print_error "这是旧版本的安装，请重装系统后再使用 1.2.2"
+      print_error "这是旧版本的安装，请重装系统后再使用 1.2.3"
       return 1
     fi
     case $choice in

@@ -11,7 +11,6 @@ listeners:
       - uuid: {{UUID}}
         flow: xtls-rprx-vision
     reality-config:
-      proxy: DIRECT
       dest: 127.0.0.1:{{CADDY_TLS_PORT}}
       private-key: {{PRIVATE_KEY}}
       short-id:

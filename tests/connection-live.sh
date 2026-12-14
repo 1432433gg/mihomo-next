@@ -25,6 +25,7 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
+trap 'echo "FAIL live line $LINENO" >&2' ERR
 ip link set lo up
 detect_system
 MIHOMO_BIN=$root/mihomo
@@ -69,7 +70,6 @@ if [[ $1 == reload && -e $root/suppress ]]; then
   cat "$root/server/config.yaml" >/dev/null
   exit 0
 fi
-if [[ $1 == reload && -e $root/dropped ]]; then exit 0; fi
 exec /usr/bin/systemctl "${@:1:$#-1}" "$unit"
 EOF
 chmod +x "$root/systemctl"
@@ -101,12 +101,13 @@ apply() {
   [[ $(stat -c %a "$INFO_FILE") == 600 ]]
   cmp -s "$MIHOMO_CONF" "$root/edited"
   connection_data compare
+  [[ $(outbound_hash) == "$outbound" ]]
   echo "PASS $label, one reload, same PID, local nonce, YAML unchanged, saved 0600"
 }
 # Run 6 -> 1 -> 1 against systemd. Inject only the first record replacement
 # failure. The retry uses the unmodified helper and the same running process.
 retry_port() (
-  local kind=$1
+  local kind=$1 from=$2
   export scenario=live-retry
   detect_system() { OS_ID=ubuntu; }
   python3() {
@@ -145,7 +146,7 @@ retry_port() (
   menu <<<$'6\n0\n0' >"$root/view" 2>"$root/errors"
   if grep -q '配置已变更' "$root/view"; then exit 1; fi
   connection_data compare
-  echo "PASS R1 live $kind 16666 -> 17777, first write failed, two reloads, same PID, verified retry, clean reopen"
+  echo "PASS R1 live $kind $from -> 17777, first write failed, two reloads, same PID, verified retry, clean reopen"
 )
 # Fail if the authenticated control exchange enters the user's proxy.
 python3 - "$root" <<'PY' &
@@ -160,16 +161,93 @@ select.select([tcp, udp], [], [])
 (root / "leak").touch()
 PY
 watcher=$!
+for i in {1..50}; do [[ ! -e $root/watching ]] || break; sleep .1; done
+[[ -e $root/watching ]]
+# A minimal local GeoSiteList. Each category has one inert domain.
+python3 - "$MIHOMO_CONF_DIR/GeoSite.dat" <<'PY'
+import pathlib, sys
+def field(n, data):
+    return bytes([n * 8 + 2, len(data)]) + data
+def category(name):
+    domain = b"\x08\x02" + field(2, name + b".invalid")
+    return field(1, field(1, name.upper()) + field(2, domain))
+pathlib.Path(sys.argv[1]).write_bytes(b"".join(map(category, [b"disney", b"twitch", b"netflix"])))
+PY
+outbound_hash() {
+  python3 - "$MIHOMO_CONF" <<'PY'
+import hashlib, json, pathlib, sys, yaml
+nodes = yaml.safe_load(pathlib.Path(sys.argv[1]).read_bytes())["proxies"]
+print(hashlib.sha256(json.dumps(nodes, sort_keys=True).encode()).hexdigest())
+PY
+}
 custom() {
   sed -i '/^rules:/,$d' "$MIHOMO_CONF"
-  cat >>"$MIHOMO_CONF" <<'YAML'
-dns: {enable: false}
+  cat >>"$MIHOMO_CONF" <<YAML
+geo-auto-update: true
+geo-update-interval: 168
+sniffer:
+  enable: true
+  override-destination: true
+  sniff:
+    HTTP: {ports: [80]}
+    TLS: {ports: [443]}
+    QUIC: {ports: [443]}
 proxies:
-  - {type: socks5, name: trap, server: 127.0.0.1, port: 19876, udp: true}
+  - name: streamingMedia
+    type: ss
+    server: 127.0.0.1
+    port: 19876
+    cipher: 2022-blake3-aes-128-gcm
+    password: "$(new_ss_password)"
+    udp: true
 rules:
-  - DOMAIN,example.invalid,REJECT
+  - GEOSITE,disney,streamingMedia
+  - GEOSITE,twitch,streamingMedia
+  - GEOSITE,netflix,streamingMedia
+  - DOMAIN-SUFFIX,18comic.ink,streamingMedia
+  - DOMAIN-SUFFIX,hanime1.me,streamingMedia
+  - MATCH,DIRECT
 YAML
-  echo "  - MATCH,$1" >>"$MIHOMO_CONF"
+  outbound=$(outbound_hash)
+  start
+}
+paired() {
+  local policy
+  for policy in DIRECT streamingMedia; do
+    if [[ $policy == streamingMedia ]]; then
+      sed -i 's/MATCH,DIRECT/MATCH,streamingMedia/' "$MIHOMO_CONF"
+    fi
+    sha256sum "$INFO_FILE" "$MIHOMO_CONF" >"$root/hashes"
+    stat -c '%i %y' "$INFO_FILE" "$MIHOMO_CONF" >"$root/metadata"
+    : >"$root/trace"
+    menu <<<$'6\n0\n0' >"$root/view" 2>"$root/errors"
+    [[ ! -s $root/errors && ! -s $root/trace ]]
+    if grep -q 配置已变更 "$root/view"; then exit 1; fi
+    sha256sum -c --status "$root/hashes"
+    stat -c '%i %y' "$INFO_FILE" "$MIHOMO_CONF" | cmp -s - "$root/metadata"
+    if [[ $policy == DIRECT ]]; then cp "$root/view" "$root/original"; fi
+    cmp -s "$root/view" "$root/original"
+    echo "PASS $PROXY MATCH,$policy view identical, no warning, no writes or service calls"
+    cat "$root/hashes"
+    menu <<<$'6\n1\n0\n0' >"$root/view" 2>"$root/errors"
+    [[ ! -s $root/errors && $(grep -cx 'reload mihomo' "$root/trace") == 1 ]]
+    if grep -Eq '^(start|stop|restart|enable|daemon-reload)' "$root/trace"; then exit 1; fi
+    [[ $(systemctl show -p MainPID --value mihomo) == "$pid" ]]
+    grep -Fxq "$(printf '%b同步成功%b' "$Green" "$Font")" "$root/view"
+    [[ $(grep -cx 正在同步最新信息…… "$root/view") == 1 ]]
+    if grep -q 配置已变更 "$root/view"; then exit 1; fi
+    sed -n '/查看 Connection —/,$p' "$root/original" >"$root/expected"
+    sed '1,/同步成功/d' "$root/view" | cmp -s - "$root/expected"
+    sha256sum -c --status "$root/hashes"
+    [[ $(stat -c %a "$INFO_FILE") == 600 && ! -e $root/leak ]]
+    sed -n '/^正在同步最新信息……/,/返回主菜单/p' "$root/view" |
+      sed -E 's/^(密码|UUID|公钥（public-key）)：.*/\1：[redacted]/'
+    echo "PASS $PROXY MATCH,$policy PID $pid, 0600, unchanged hashes, $(paste -sd ',' "$root/trace")"
+  done
+  sed -i 's/MATCH,streamingMedia/MATCH,DIRECT/' "$MIHOMO_CONF"
+  sync_connection >"$root/output"
+  grep -q 同步成功 "$root/output"
+  sleep 1
 }
 load_info
 PROXY=ss
@@ -177,83 +255,8 @@ SS_PORT=16666
 SS_PASSWORD=$(new_ss_password)
 write_mihomo_config
 save_info
-# Exercise real application, with both the credentials and port held fixed.
-# This extra SOCKS entry point is only for observing the test policy.
-echo 'socks-port: 19775' >>"$MIHOMO_CONF"
-grep -Fxq "external-controller-unix: $STATE_DIR/mihomo.sock" "$MIHOMO_CONF"
-[[ $(stat -c %a "$STATE_DIR") == 700 ]]
-start
-policy() {
-  python3 - "$1" <<'PY'
-import os, socket, sys
-# A fresh loopback connection must reach our sink only for DIRECT.
-with socket.socket() as sink, socket.create_connection(("127.0.0.1", 19775), 2) as client:
-    sink.bind(("127.0.0.1", 0))
-    sink.listen(1)
-    sink.settimeout(1)
-    client.sendall(b"\x05\x01\x00")
-    assert client.recv(2, socket.MSG_WAITALL) == b"\x05\x00"
-    token = os.urandom(32)
-    client.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01" +
-                   sink.getsockname()[1].to_bytes(2, "big") + token)
-    try:
-        peer, _ = sink.accept()
-    except socket.timeout:
-        result = "REJECT"
-    else:
-        with peer:
-            peer.settimeout(1)
-            assert peer.recv(len(token), socket.MSG_WAITALL) == token
-        result = "DIRECT"
-    print("observed loopback policy", result)
-    assert result == sys.argv[1]
-PY
-  [[ $(curl --max-time 2 -fsS --unix-socket "$STATE_DIR/mihomo.sock" http://localhost/rules | jq -r '.rules[-1].proxy') == "$1" ]]
-}
-policy DIRECT
-sed -i 's/MATCH,DIRECT/MATCH,REJECT/' "$MIHOMO_CONF"
-cp "$INFO_FILE" "$root/prior"
-cp "$MIHOMO_CONF" "$root/routing"
-missed=0
-for hook in dropped suppress genuine; do
-  : >"$root/trace"
-  touch "$root/$hook"
-  menu <<<$'6\n1\n0\n0' >"$root/view" 2>"$root/errors"
-  rm "$root/$hook"
-  [[ ! -s $root/errors && $(grep -cx 'reload mihomo' "$root/trace") == 1 ]]
-  [[ $(systemctl show -p MainPID --value mihomo) == "$pid" ]]
-  if grep -Eq '^(start|stop|restart|enable|daemon-reload)' "$root/trace"; then exit 1; fi
-  cmp -s "$MIHOMO_CONF" "$root/routing"
-  if [[ $hook == genuine ]]; then policy REJECT; result=同步成功; else
-    policy DIRECT
-    cmp -s "$INFO_FILE" "$root/prior"
-    result=同步失败
-  fi
-  echo "routing-only $hook, PID $pid, $(grep -oE '同步成功|同步失败' "$root/view")"
-  if ! grep -q "$result" "$root/view"; then missed=1; fi
-done
-if (( missed )); then echo "FAIL routing-only read without apply"; exit 1; fi
-echo "PASS routing-only dropped, unrelated read, genuine apply and retry"
-# A legacy file can be reloaded but cannot prove a routing-only change
-# without a new private endpoint. Preserve the edit and support opting in.
-sed -i '/^external-controller-unix:/d;s/MATCH,REJECT/MATCH,DIRECT/' "$MIHOMO_CONF"
-cp "$MIHOMO_CONF" "$root/legacy"
-cp "$INFO_FILE" "$root/prior"
-sync_connection >"$root/output"
-grep -q 同步失败 "$root/output"
-cmp -s "$INFO_FILE" "$root/prior"
-cmp -s "$MIHOMO_CONF" "$root/legacy"
-sleep 1
-sed -i "1i external-controller-unix: $STATE_DIR/mihomo.sock" "$MIHOMO_CONF"
-sync_connection >"$root/output"
-grep -q 同步成功 "$root/output"
-policy DIRECT
-[[ $(systemctl show -p MainPID --value mihomo) == "$pid" ]]
-echo 'PASS legacy unverified policy retained, private socket retry confirmed without restart'
-custom trap
-sync_connection >"$root/output"
-grep -q 同步成功 "$root/output"
-echo "PASS SS route-only sync MATCH,trap"
+custom
+paired
 # No configuration values are passed in process arguments.
 rotate() {
   python3 - "$MIHOMO_CONF" "$1" <<'PY'
@@ -282,13 +285,27 @@ apply 'SS same-port password TCP and UDP'
 DOMAIN=example.invalid READER_PUBLIC_PORT=443 READER_VERSION=latest
 save_info
 write_caddy_config
+cp "$MIHOMO_CONF" "$root/valid"
+cp "$INFO_FILE" "$root/before"
+for edit in '0,/password:/s/password:.*/password: invalid/' 's/port: 16666/port: 443/'; do
+  sed "$edit" "$root/valid" >"$MIHOMO_CONF"
+  cp "$MIHOMO_CONF" "$root/edited"
+  : >"$root/trace"
+  sync_connection >"$root/output"
+  grep -q 同步失败 "$root/output"
+  [[ ! -s $root/trace ]]
+  cmp -s "$INFO_FILE" "$root/before"
+  cmp -s "$MIHOMO_CONF" "$root/edited"
+done
+echo 'PASS malformed SS key and Reader port conflict rejected before reload'
+cp "$root/valid" "$MIHOMO_CONF"
 sed -i 's/port: 16666/port: 17777/' "$MIHOMO_CONF"
-retry_port ss
+retry_port ss 16666
 load_info
 rotate cipher
 apply 'SS with Reader cipher and password TCP and UDP'
 [[ $READER_PUBLIC_PORT == 443 && $SS_PORT == 17777 ]]
-sed -i 's/udp: true/udp: false/' "$MIHOMO_CONF"
+sed -i '0,/udp: true/s//udp: false/' "$MIHOMO_CONF"
 apply 'SS UDP disabled'
 [[ $SS_UDP == false ]]
 SS_PORT=18888
@@ -296,12 +313,14 @@ write_mihomo_config
 grep -q 'preserve me' "$MIHOMO_CONF"
 grep -q 'udp: false' "$MIHOMO_CONF"
 grep -q 'aes-256-gcm' "$MIHOMO_CONF"
+[[ $(outbound_hash) == "$outbound" ]]
 echo 'PASS SS management preserves cipher, UDP and comments'
 /usr/bin/systemctl stop "$unit"
 rm -f "$INFO_FILE" "$MIHOMO_CONF"
 load_info
 PROXY=vless
-DOMAIN=example.invalid READER_PUBLIC_PORT=16666 READER_VERSION=latest
+DOMAIN=example.invalid READER_PUBLIC_PORT=443 READER_VERSION=latest
+VLESS_SNI=$DOMAIN
 VLESS_PORT=$READER_PUBLIC_PORT
 UUID=$(new_uuid)
 generate_keys
@@ -314,8 +333,8 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyou
 jq '.apps.tls = {"certificates":{"load_files":[{"certificate":"cert.pem","key":"key.pem"}]}} | .apps.http.servers.reader.automatic_https.disable_certificates=true' caddy.json >local.json
 mv local.json caddy.json
 systemctl start caddy
-custom REJECT
-start
+custom
+paired
 # RFC 7748 Alice, independent expected public key.
 expected=$(python3 - "$MIHOMO_CONF" <<'PY'
 import base64, sys, pathlib, yaml
@@ -344,7 +363,7 @@ rm suppress
   grep -q 同步失败 view
   cmp -s "$INFO_FILE" before
 )
-apply 'VLESS RFC 7748 key only after dropped reload, MATCH,REJECT'
+apply 'VLESS RFC 7748 key only after dropped reload'
 [[ $PUBLIC_KEY == "$expected" ]]
 load_info
 [[ $PUBLIC_KEY == "$expected" ]]
@@ -359,7 +378,7 @@ grep -q 上次保存 view
 [[ $(<view) == *"$expected"* && $(<view) != *"$PRIVATE_KEY"* ]]
 cmp -s "$INFO_FILE" vector
 cp valid "$MIHOMO_CONF"
-echo "PASS RFC 7748 exact public key, failed save, retry, reopen and invalid key, no private key displayed"
+echo "PASS RFC 7748 exact public key $expected, failed save, retry, reopen and invalid key, no private key displayed"
 python3 - "$MIHOMO_CONF" <<'PY'
 import pathlib, sys, uuid, yaml
 p = pathlib.Path(sys.argv[1])
@@ -383,7 +402,7 @@ apply 'VLESS key pair, short ID and SNI'
 [[ $PUBLIC_KEY != "$old_public" && $DOMAIN == example.invalid && $VLESS_SNI == alt.example.invalid ]]
 sed -i 's/flow: xtls-rprx-vision/flow: ""/' "$MIHOMO_CONF"
 apply 'VLESS empty flow'
-sed -i 's/port: 16666/port: 17777/' "$MIHOMO_CONF"
+sed -i 's/port: 443$/port: 17777/' "$MIHOMO_CONF"
 cp "$INFO_FILE" old
 : >trace
 sync_connection >output 2>&1
@@ -392,9 +411,9 @@ cmp old "$INFO_FILE"
 [[ ! -s trace ]]
 echo 'PASS VLESS incompatible redirect refused before reload'
 # Simulate an operator who has already aligned the redirect.
-sed -i 's/:16666{/:17777{/' "$CADDY_CONF"
+sed -i 's/host}{/host}:17777{/' "$CADDY_CONF"
 cp "$CADDY_CONF" redirect
-retry_port vless
+retry_port vless 443
 load_info
 cmp redirect "$CADDY_CONF"
 [[ $VLESS_PORT == 17777 && $READER_PUBLIC_PORT == 17777 && $DOMAIN == example.invalid ]]
@@ -403,6 +422,7 @@ write_mihomo_config
 save_info
 connection_data compare
 systemctl is-active --quiet caddy
+[[ $(outbound_hash) == "$outbound" ]]
 echo 'PASS VLESS management preserves synced fields, Caddy unchanged'
 
 [[ -e watching && ! -e leak ]]

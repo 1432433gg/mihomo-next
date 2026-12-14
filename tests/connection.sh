@@ -57,7 +57,7 @@ check_saved() {
 }
 view $'\nX\n10\n0\n9'
 [[ $(grep -c '请输入正确的数字' plain) == 3 && ! -s calls && ! -s parser ]]
-grep -Fq $'\033[31m[1.2.2]\033[0m' "$out"
+grep -Fq $'\033[31m[1.2.3]\033[0m' "$out"
 grep -Fq $'\033[32m0.\033[0m  退出脚本' "$out"
 grep -Fq '   当前部署：未安装' plain
 head -n 19 plain
