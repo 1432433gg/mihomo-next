@@ -33,7 +33,7 @@ sed -i 's/"persist": false/"persist": false, "custom": true/' "$CADDY_CONF"
 echo unchanged >"$CADDY_XDG/marker"
 sha256sum "$INFO_FILE" "$CADDY_XDG/marker" >protected
 if connection_data compare 2>/dev/null; then exit 1; fi
-sync_connection >view
+if sync_connection >view; then exit 1; fi
 grep -q 同步失败 view
 echo 'PASS pending unsupported connection cannot sync'
 

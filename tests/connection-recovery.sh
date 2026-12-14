@@ -67,6 +67,13 @@ PY
   save_info
   cp "$INFO_FILE" before
 }
+edit_credential() {
+  if [[ $PROXY == ss ]]; then
+    sed -i "s|password: .*|password: \"$(new_ss_password)\"|" "$MIHOMO_CONF"
+  else
+    sed -i "s/uuid: .*/uuid: $(new_uuid)/" "$MIHOMO_CONF"
+  fi
+}
 # Keep both protocols on their original port for the injected failures.
 export fixture_port=16666
 # Check each refresh separately. The retry must see the unmodified files.
@@ -77,13 +84,7 @@ for kind in ss vless; do
     changed=0
     case $edit in
       routing) sed -i 's/MATCH,DIRECT/MATCH,REJECT/' "$MIHOMO_CONF" ;;
-      credential)
-        changed=1
-        if [[ $kind == ss ]]; then
-          sed -i "s|password: .*|password: \"$(new_ss_password)\"|" "$MIHOMO_CONF"
-        else
-          sed -i "s/uuid: .*/uuid: $(new_uuid)/" "$MIHOMO_CONF"
-        fi ;;
+      credential) changed=1; edit_credential ;;
     esac
     cp "$MIHOMO_CONF" edited
     scenario=reload-once
@@ -101,8 +102,11 @@ for kind in ss vless; do
       /^—————— 查看 Connection / {page++}
       /配置已变更/ {warnings[page]++}
       /^以下为上次保存的信息$/ {labels[page]++; if (details[page]) bad=1}
-      /^端口：/ {details[page]++}
+      /^—————— (Shadowsocks 2022|VLESS Reality) / {details[page]++}
+      /^(密码|UUID)：/ {credential[page]=$0}
       END {
+        if (!credential[1] || credential[1]!=credential[2] || !credential[3]) bad=1
+        if ((credential[1]!=credential[3]) != changed) bad=1
         for (i=1; i<=3; i++) {
           printf "  %s warning=%d saved-label=%d\n", (i==1?"initial":i==2?"failed":"retry"), warnings[i], labels[i]
           if (warnings[i]+0 != (i<3 && changed) || labels[i]+0 != (i==2 || (i==1 && changed)) || details[i]!=1) bad=1
@@ -119,6 +123,7 @@ for kind in ss vless; do
     [[ ! -s errors && $(grep -c '查看 Connection —' view) == 3 ]]
     grep -q 同步失败 view
     awk '/^—————— 查看 Connection / {page++} page==3 && /上次保存|配置已变更/ {exit 1}' view
+    echo "  reopened after failure, no label or warning"
   done
 done
 (( display_failed == 0 )) || exit 1
@@ -129,11 +134,7 @@ for kind in ss vless; do
                   changed-pid missing-tcp wrong-udp other-owner concurrent; do
     cp valid "$MIHOMO_CONF"
     : >calls
-    if [[ $kind == ss ]]; then
-      sed -i "s|password: .*|password: \"$(new_ss_password)\"|" "$MIHOMO_CONF"
-    else
-      sed -i "s/uuid: .*/uuid: $(new_uuid)/" "$MIHOMO_CONF"
-    fi
+    edit_credential
     case $scenario in
       malformed) echo 'invalid: [' >>"$MIHOMO_CONF" ;;
       ambiguous) sed -i "/^rules:/i\\  - {name: $(awk '/^  - name:/ {print $3}' "$MIHOMO_CONF"), port: 18888}" "$MIHOMO_CONF" ;;

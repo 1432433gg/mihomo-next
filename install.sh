@@ -2395,18 +2395,23 @@ sync_connection() {
     echo -e "${Green}同步成功${Font}"
   else
     echo -e "${Red}同步失败${Font}"
+    return 1
   fi
 }
 
 connection_menu() {
-  local selection connection_ip=""
+  local selection connection_ip="" sync_failed=0 changed
   if [[ $PROXY == ss ]]; then connection_ip=$(get_public_ip 4 || get_public_ip 6 || :); fi
   while :; do
     echo "—————— 查看 Connection ——————"
     deployment_line
     echo
+    changed=0
     if [[ -n $PROXY ]] && ! connection_data compare >/dev/null 2>&1; then
+      changed=1
       echo -e "${Yellow}[提示] 配置已变更，请同步。${Font}"
+    fi
+    if (( changed || sync_failed )); then
       echo "以下为上次保存的信息"
       echo
     fi
@@ -2419,7 +2424,12 @@ connection_menu() {
     read -rp "请输入数字：" selection || return 0
     case $selection in
       0) back=1; return 0 ;;
-      1) if [[ -n $PROXY ]]; then sync_connection; continue; fi ;;
+      1)
+        if [[ -n $PROXY ]]; then
+          sync_failed=0
+          sync_connection || sync_failed=1
+          continue
+        fi ;;
     esac
     print_error "请输入正确的数字"
   done

@@ -340,7 +340,7 @@ for edit in '0,/password:/s/password:.*/password: invalid/' 's/port: 16666/port:
   sed "$edit" "$root/valid" >"$MIHOMO_CONF"
   cp "$MIHOMO_CONF" "$root/edited"
   : >"$root/trace"
-  sync_connection >"$root/output"
+  if sync_connection >"$root/output"; then exit 1; fi
   grep -q 同步失败 "$root/output"
   [[ ! -s $root/trace ]]
   cmp -s "$INFO_FILE" "$root/before"
@@ -450,7 +450,7 @@ apply 'VLESS empty flow'
 sed -i 's/port: 443$/port: 17777/' "$MIHOMO_CONF"
 cp "$INFO_FILE" old
 : >trace
-sync_connection >output 2>&1
+if sync_connection >output 2>&1; then exit 1; fi
 grep -q '同步失败' output
 cmp old "$INFO_FILE"
 [[ ! -s trace ]]

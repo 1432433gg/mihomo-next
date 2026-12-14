@@ -245,7 +245,11 @@ attempt() {
   if [[ $result == 成功 ]]; then color=$Green; fi
   printf '正在同步最新信息……\n%b同步%s%b\n' "$color" "$result" "$Font" >expected
   : >calls
-  sync_connection >actual 2>errors
+  if sync_connection >actual 2>errors; then
+    [[ $result == 成功 ]]
+  else
+    [[ $result == 失败 ]]
+  fi
   cmp -s actual expected
   [[ ! -s errors ]]
   sha256sum -c --status unrelated
