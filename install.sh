@@ -2268,17 +2268,18 @@ def owns(pid, port, udp):
 
 def verify_listeners(pid, port, udp):
     deadline = time.monotonic() + 12
+    # A successful reload can return before the listener is ready. Check
+    # two consecutive samples without opening a connection to the service.
+    ready = False
     while time.monotonic() < deadline:
         require(service_pid() == pid)
-        try:
-            if owns(pid, port, udp):
-                require(service_pid() == pid and owns(pid, port, udp))
-                return
-        except (OSError, ValueError):
-            pass
+        current = owns(pid, port, udp)
+        if ready and current:
+            return
+        ready = current
         time.sleep(0.25)
     raise TimeoutError()
-    raise TimeoutError()
+
 
 def replace(path, data, check):
     # Keep the old inode until the replacement has been read back successfully.

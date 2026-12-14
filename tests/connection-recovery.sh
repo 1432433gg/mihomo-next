@@ -71,7 +71,8 @@ export fixture_port=16666
 for kind in ss vless; do
   reset_state "$kind"
   cp "$MIHOMO_CONF" valid
-  for scenario in malformed ambiguous stopped bad-check reload-error reload-timeout missing-tcp other-owner concurrent; do
+  for scenario in malformed ambiguous stopped bad-check reload-error reload-timeout \
+                  changed-pid missing-tcp wrong-udp other-owner concurrent; do
     cp valid "$MIHOMO_CONF"
     : >calls
     if [[ $kind == ss ]]; then
@@ -96,6 +97,8 @@ for kind in ss vless; do
       stopped) [[ $(<calls) == is-active ]] ;;
       bad-check) [[ $(tail -1 calls) == validate ]] ;;
       reload-error|reload-timeout) [[ $(tail -1 calls) == reload ]] ;;
+      changed-pid) [[ $(grep -cx -- '-t' calls) == 1 && $(tail -1 calls) == show ]] ;;
+      wrong-udp) [[ $(grep -cx -- '-u' calls) == 12 ]] ;;
       other-owner|missing-tcp) [[ $(grep -cx -- '-t' calls) == 12 ]] ;;
       concurrent) grep -qx -- '-u' calls ;;
     esac

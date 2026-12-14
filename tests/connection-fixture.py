@@ -29,6 +29,8 @@ def run(*cmd, **options):
         require(cmd[1] in ("show", "reload", "is-active"))
         if cmd[1] == "is-active":
             require(mode != "stopped")
+        if cmd[1] == "show" and mode == "changed-pid" and tcp_checks:
+            return b"456"
         if cmd[1] == "reload":
             require(mode != "reload-error")
             if mode == "reload-timeout":
@@ -43,8 +45,12 @@ def run(*cmd, **options):
             trace("busy" if busy else "free")
             return b"occupied" if busy else b""
         trace(cmd[2])
-        if cmd[2] == "-u" and (mode == "port-no-udp" or (root / "vless").exists()):
-            return b""
+        if cmd[2] == "-u":
+            expect_udp = not (root / "vless").exists()
+            if mode == "wrong-udp":
+                expect_udp = not expect_udp
+            if mode == "port-no-udp" or not expect_udp:
+                return b""
         if cmd[2] == "-t":
             tcp_checks += 1
             if mode in ("port-no-tcp", "missing-tcp") or (mode == "delay" and tcp_checks <= 2):
