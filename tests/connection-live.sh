@@ -164,7 +164,7 @@ PY
 watcher=$!
 for i in {1..50}; do [[ ! -e $root/watching ]] || break; sleep .1; done
 [[ -e $root/watching ]]
-# A minimal local GeoSiteList. Each category has one inert domain.
+# Mihomo checks CN when opening the local GeoSiteList. Use inert domains throughout.
 python3 - "$MIHOMO_CONF_DIR/GeoSite.dat" <<'PY'
 import pathlib, sys
 def field(n, data):
@@ -172,7 +172,7 @@ def field(n, data):
 def category(name):
     domain = b"\x08\x02" + field(2, name + b".invalid")
     return field(1, field(1, name.upper()) + field(2, domain))
-pathlib.Path(sys.argv[1]).write_bytes(b"".join(map(category, [b"disney", b"twitch", b"netflix"])))
+pathlib.Path(sys.argv[1]).write_bytes(b"".join(map(category, [b"cn", b"disney", b"twitch", b"netflix"])))
 PY
 outbound_hash() {
   python3 - "$MIHOMO_CONF" <<'PY'

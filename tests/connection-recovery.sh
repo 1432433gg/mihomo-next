@@ -75,7 +75,7 @@ for kind in ss vless; do
     cp valid "$MIHOMO_CONF"
     : >calls
     if [[ $kind == ss ]]; then
-      sed -i "s/password: .*/password: \"$(new_ss_password)\"/" "$MIHOMO_CONF"
+      sed -i "s|password: .*|password: \"$(new_ss_password)\"|" "$MIHOMO_CONF"
     else
       sed -i "s/uuid: .*/uuid: $(new_uuid)/" "$MIHOMO_CONF"
     fi
