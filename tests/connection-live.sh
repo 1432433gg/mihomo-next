@@ -25,6 +25,7 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
+set -E
 trap 'echo "FAIL live line $LINENO" >&2' ERR
 ip link set lo up
 detect_system
@@ -209,6 +210,8 @@ rules:
   - MATCH,DIRECT
 YAML
   outbound=$(outbound_hash)
+  echo "Validating $PROXY with offline geodata"
+  "$MIHOMO_BIN" -t -d "$MIHOMO_CONF_DIR"
   start
 }
 paired() {
