@@ -11,7 +11,7 @@ mode = os.environ["scenario"]
 root = Path(os.environ["root"])
 cfg = ns["config"]
 clock = 0
-calls = 0
+tcp_checks = 0
 applied = root / "applied"
 port = "17777" if mode.startswith("port-") else os.environ.get("fixture_port", "15555")
 
@@ -22,6 +22,7 @@ def trace(label):
 
 
 def run(*cmd, **options):
+    global tcp_checks
     if cmd[0] == "systemctl":
         require(cmd[-1] == "mihomo")
         trace(cmd[1])
@@ -30,7 +31,9 @@ def run(*cmd, **options):
             require(mode != "stopped")
         if cmd[1] == "reload":
             require(mode != "reload-error")
-            cfg.read_bytes()
+            if mode == "reload-timeout":
+                require(options["timeout"] == 10)
+                raise ns["sp"].TimeoutExpired(cmd, options["timeout"])
             if mode.startswith("port-"):
                 applied.touch()
         return b"123"
@@ -42,8 +45,14 @@ def run(*cmd, **options):
         trace(cmd[2])
         if cmd[2] == "-u" and (mode == "port-no-udp" or (root / "vless").exists()):
             return b""
-        if cmd[2] == "-t" and mode == "port-no-tcp":
-            return b""
+        if cmd[2] == "-t":
+            tcp_checks += 1
+            if mode in ("port-no-tcp", "missing-tcp") or (mode == "delay" and tcp_checks <= 2):
+                return b""
+            if tcp_checks == 1 and mode == "concurrent":
+                cfg.write_bytes(cfg.read_bytes() + b"# concurrent edit\n")
+            if tcp_checks == 1 and mode == "record-edit":
+                ns["record"].write_bytes(ns["record"].read_bytes() + b"SHORT_ID=\n")
         owner = "456" if mode in ("other-owner", "port-foreign") else "123"
         owners = '("mihomo",pid=%s,fd=9)' % owner
         if mode == "port-ambiguous":
@@ -59,18 +68,6 @@ def run(*cmd, **options):
     return b""
 
 
-def probe(settings):
-    global calls
-    calls += 1
-    trace("probe")
-    require((settings.get("SS_PORT") or settings.get("VLESS_PORT")) == port)
-    if mode == "concurrent":
-        cfg.write_bytes(cfg.read_bytes() + b"# concurrent edit\n")
-    if mode == "record-edit":
-        ns["record"].write_bytes(ns["record"].read_bytes() + b"SHORT_ID=\n")
-    return mode not in ("unchanged", "port-stale") and (mode != "delay" or calls > 2)
-
-
 def advance(seconds):
     global clock
     clock += 1
@@ -84,7 +81,7 @@ if ns["action"] == "sync" and mode in ("port-retry", "live-retry"):
         marker = root / "injected"
         if Path(dst) == ns["record"] and not marker.exists():
             if mode == "port-retry":
-                require(applied.exists() and calls == 1)
+                require(applied.exists() and tcp_checks > 0)
                 trace("save-error")
             marker.touch()
             raise OSError("first write rejected")
@@ -109,8 +106,7 @@ if ns["action"] == "sync" and mode in ("live", "live-retry"):
 elif ns["action"] == "sync":
     print("suppressed stdout")
     print("suppressed stderr", file=sys.stderr)
-    # Only the isolated systemd suite can prove a real reload and live auth.
-    ns.update(run=run, local_probe=probe)
+    ns["run"] = run
     ns["time"].monotonic = lambda: clock
     ns["time"].sleep = advance
     if mode == "save":

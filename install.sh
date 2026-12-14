@@ -2106,13 +2106,11 @@ import base64
 import json
 import os
 import re
-import socket
 import stat
 import subprocess as sp
 import sys
 import tempfile
 import time
-from contextlib import ExitStack
 from pathlib import Path
 
 import yaml
@@ -2268,102 +2266,18 @@ def owns(pid, port, udp):
     return True
 
 
-def test_socket(stack, protocol):
-    sock = stack.enter_context(socket.socket(socket.AF_INET, protocol))
-    sock.bind(("127.0.0.1", 0))
-    sock.settimeout(1.5)
-    return sock
-
-
-def endpoint(sock):
-    return "127.0.0.1:" + str(sock.getsockname()[1])
-
-
-def local_probe(settings):
-    # A separate client must actually deliver a fresh nonce through the listener.
-    proxy = dict(name="verify", server="127.0.0.1", udp=True)
-    if "SS_PORT" in settings:
-        proxy.update(type="ss", port=int(settings["SS_PORT"]), cipher=settings["SS_CIPHER"],
-                     password=settings["SS_PASSWORD"])
-    else:
-        proxy.update(type="vless", port=int(settings["VLESS_PORT"]), uuid=settings["UUID"],
-                     flow=settings["VLESS_FLOW"], tls=True, servername=settings["VLESS_SNI"])
-        proxy["client-fingerprint"] = "chrome"
-        proxy["reality-opts"] = {"public-key": settings["PUBLIC_KEY"], "short-id": settings["SHORT_ID"]}
-
-    with tempfile.TemporaryDirectory(dir=str(record.parent)) as directory, ExitStack() as stack:
-        # The sing inbound handles its reserved mux destination after
-        # authentication and before routing. A Yamux PING opens no streams.
-        local = test_socket(stack, socket.SOCK_STREAM)
-        tunnels = [dict(network=["tcp"], address=endpoint(local),
-                        target="sp.mux.sing-box.arpa:444", proxy="verify")]
-        client_config = {"log-level": "silent", "mode": "rule", "proxies": [proxy], "tunnels": tunnels}
-        udp = settings.get("SS_UDP") == "true"
-        if udp:
-            # The live SS listener shares one key across TCP/UDP. Check its
-            # UDP owner separately. Exercise UDP payloads only on a private
-            # loopback copy, since a live datagram would enter user routing.
-            sink = test_socket(stack, socket.SOCK_DGRAM)
-            relay = test_socket(stack, socket.SOCK_DGRAM)
-            test = test_socket(stack, socket.SOCK_DGRAM)
-            test_port = test.getsockname()[1]
-            require(test_port != proxy["port"])
-            client_config["listeners"] = [dict(type="shadowsocks", name="local-ss",
-                listen="127.0.0.1", port=test_port, udp=True, cipher=proxy["cipher"],
-                password=proxy["password"])]
-            client_config["rules"] = ["MATCH,DIRECT"]
-            client_config["proxies"].append(dict(proxy, name="private", port=test_port))
-            tunnels.append(dict(network=["udp"], address=endpoint(relay), target=endpoint(sink), proxy="private"))
-            test.close()
-            relay.close()
-        (Path(directory) / "config.yaml").write_text(json.dumps(client_config))
-        address = local.getsockname()
-        local.close()
-        client = sp.Popen([binary, "-d", directory], stdin=sp.DEVNULL,
-                          stdout=sp.DEVNULL, stderr=sp.DEVNULL)
-        try:
-            for _ in range(30):
-                require(client.poll() is None)
-                try:
-                    stream = stack.enter_context(socket.create_connection(address, timeout=1.5))
-                    break
-                except ConnectionRefusedError:
-                    time.sleep(0.05)
-            else:
-                return False
-            nonce = os.urandom(4)
-            # sing-mux version 0, protocol 1, Yamux v0 PING/SYN on stream 0.
-            stream.sendall(b"\x00\x01\x00\x02\x00\x01" + bytes(4) + nonce)
-            expected = b"\x00\x02\x00\x02" + bytes(4) + nonce
-            require(stream.recv(12, socket.MSG_WAITALL) == expected)
-            if udp:
-                nonce = os.urandom(32)
-                source = test_socket(stack, socket.SOCK_DGRAM)
-                source.sendto(nonce, ("127.0.0.1", int(tunnels[1]["address"].split(":")[1])))
-                data, remote = sink.recvfrom(64)
-                require(data == nonce)
-                sink.sendto(data, remote)
-                require(source.recv(64) == nonce)
-            return client.poll() is None
-        finally:
-            client.kill()
-            client.wait(timeout=2)
-
-
-def verify(pid, changes, changed):
-    port = changes.get("SS_PORT") or changes["VLESS_PORT"]
-    udp = changes.get("SS_UDP") == "true"
+def verify_listeners(pid, port, udp):
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
         require(service_pid() == pid)
         try:
-            # Routing-only reloads may keep the existing listener.
-            if owns(pid, port, udp) and (not changed or local_probe(changes)):
+            if owns(pid, port, udp):
                 require(service_pid() == pid and owns(pid, port, udp))
                 return
         except (OSError, ValueError):
             pass
         time.sleep(0.25)
+    raise TimeoutError()
     raise TimeoutError()
 
 def replace(path, data, check):
@@ -2439,9 +2353,8 @@ def main():
         if redirect is not None:
             require(read(caddy) == redirect)
 
-    changed = any(saved.get(k) != v for k, v in changes.items())
     if action in ("compare", "patch"):
-        require(not changed)
+        require(all(saved.get(k) == v for k, v in changes.items()))
         if action == "patch":
             edited, expected = patch(tree, text, changes)
             require(connection(parse(edited.decode(), saved)[1], saved) == expected)
@@ -2455,17 +2368,16 @@ def main():
     pid = service_pid()
     port_key = "SS_PORT" if "SS_PORT" in changes else "VLESS_PORT"
     port = changes[port_key]
+    udp = changes.get("SS_UDP") == "true"
     if saved[port_key] != port and run("ss", "-Hlntu", "sport = :" + port).strip():
-        # An earlier reload can have succeeded before persistence failed.
-        # Accept only this service's complete listener set, then verify again
-        # after reload, including an actual exchange with the edited credentials.
-        require(owns(pid, port, changes.get("SS_UDP") == "true"))
+        # A previous reload may have succeeded before saving the new port.
+        require(owns(pid, port, udp))
     run(binary, "-t", "-d", str(config.parent), timeout=15)
     unchanged()
     require(pid == service_pid())
     run("systemctl", "reload", "mihomo", timeout=10)
     unchanged()
-    verify(pid, changes, changed)
+    verify_listeners(pid, port, udp)
     stored.update(changes)
     data = "".join(k + "=" + v + "\n" for k, v in stored.items()).encode()
     replace(record, data, unchanged)

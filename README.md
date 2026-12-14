@@ -44,7 +44,7 @@ wget -N https://raw.githubusercontent.com/1432433gg/mihomo-next/main/install.sh 
 
 ### 同步连接信息
 
-SS 和 VLESS 都可在手动编辑 `/etc/mihomo/config.yaml` 后选择 **6 → 1**。脚本校验完整配置，重载 Mihomo，检查监听器并保存连接信息。同步成功不代表每条路由都已生效。
+SS 和 VLESS 都可在手动编辑 `/etc/mihomo/config.yaml` 后选择 **6 → 1**。脚本校验完整配置，重载 Mihomo，检查监听器并保存连接信息。同步不试连，也不验证分流效果。
 
 仅查看不会写入文件或重载服务。只改路由、DNS、嗅探或出站设置不会触发连接变更提示。同步失败时仍显示上次保存的值，重载可能已生效，请检查配置和服务后重试。单独部署 Reader 时无需同步。
 

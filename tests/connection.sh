@@ -251,7 +251,7 @@ attempt() {
   sha256sum -c --status unrelated
 }
 for scenario in missing malformed duplicate ambiguous unsafe unsupported unreadable stopped bad-check \
-                validate-edit reload-error other-owner unchanged concurrent record-edit save readback; do
+                validate-edit reload-error other-owner missing-tcp concurrent record-edit save readback; do
   cp old "$INFO_FILE"
   cp pending "$MIHOMO_CONF"
   case $scenario in
@@ -303,20 +303,20 @@ scenario=delay
   view $'6\nbad\n1\n0\n0'
 )
 grep -q '同步成功' plain
-[[ $(grep -cx probe calls) == 3 ]]
+[[ $(grep -cx -- '-t' calls) == 4 ]]
 if grep -q '配置已变更' plain; then exit 1; fi
 load_info
 view 6
 [[ $(<plain) == *"$SS_PASSWORD"* && $READER_PUBLIC_PORT == 443 ]]
 if grep -q '配置已变更' plain; then exit 1; fi
 cmp pending "$MIHOMO_CONF"
-echo 'PASS reread on selection, invalid input retry, delayed reload, refresh and reopen'
+echo 'PASS reread on selection, invalid input retry, delayed TCP listener, refresh and reopen'
 cp base "$MIHOMO_CONF"
-scenario=unchanged
+scenario=reload-error
 view $'6\n1\n0\n0'
 [[ $(grep -c '配置已变更' plain) == 2 ]]
 grep -q '同步失败' plain
 scenario=normal
 attempt 成功
 connection_data compare
-echo 'PASS same-port failure retains warning, retry succeeds, both streams exact, unrelated files unchanged'
+echo 'PASS same-port reload error retains warning, retry succeeds, both streams exact, unrelated files unchanged'

@@ -71,7 +71,7 @@ export fixture_port=16666
 for kind in ss vless; do
   reset_state "$kind"
   cp "$MIHOMO_CONF" valid
-  for scenario in malformed ambiguous stopped bad-check reload-error other-owner concurrent; do
+  for scenario in malformed ambiguous stopped bad-check reload-error reload-timeout missing-tcp other-owner concurrent; do
     cp valid "$MIHOMO_CONF"
     : >calls
     if [[ $kind == ss ]]; then
@@ -95,9 +95,9 @@ for kind in ss vless; do
       malformed|ambiguous) [[ ! -s calls ]] ;;
       stopped) [[ $(<calls) == is-active ]] ;;
       bad-check) [[ $(tail -1 calls) == validate ]] ;;
-      reload-error) [[ $(tail -1 calls) == reload ]] ;;
-      other-owner) grep -qx -- '-t' calls; if grep -qx probe calls; then exit 1; fi ;;
-      concurrent) grep -qx probe calls ;;
+      reload-error|reload-timeout) [[ $(tail -1 calls) == reload ]] ;;
+      other-owner|missing-tcp) [[ $(grep -cx -- '-t' calls) == 12 ]] ;;
+      concurrent) grep -qx -- '-u' calls ;;
     esac
     echo "PASS simulated $kind $scenario, saved 0600, calls $(sort calls | uniq -c | xargs)"
     sha256sum "$INFO_FILE" "$MIHOMO_CONF"
@@ -123,7 +123,7 @@ for kind in ss vless; do
     continue
   fi
   [[ $(grep -c '配置已变更' view) == 2 && $(grep -c '同步失败' view) == 1 ]]
-  [[ $(grep -c '同步成功' view) == 1 && $(grep -cx probe calls) == 2 ]]
+  [[ $(grep -c '同步成功' view) == 1 && $(grep -cx reload calls) == 2 ]]
   [[ $(stat -c %a "$INFO_FILE") == 600 ]]
   load_info
   if [[ $kind == ss ]]; then
@@ -182,7 +182,7 @@ cmp -s before "$INFO_FILE"
 grep -Fxq 'stop mihomo' services
 grep -Fxq 'start mihomo' services
 echo 'PASS R2 partial change still restores config and service'
-for scenario in port-foreign port-unknown port-ambiguous port-no-tcp port-no-udp port-stale; do
+for scenario in port-foreign port-unknown port-ambiguous port-no-tcp port-no-udp; do
   reset_state ss
   touch applied
   sed -i 's/port: 16666/port: 17777/' "$MIHOMO_CONF"
@@ -190,9 +190,7 @@ for scenario in port-foreign port-unknown port-ambiguous port-no-tcp port-no-udp
   grep -q '同步失败' view
   cmp -s before "$INFO_FILE"
   [[ ! -s services ]]
-  if [[ $scenario == port-stale ]]; then
-    if ! grep -qx probe calls; then failed=1; continue; fi
-  elif grep -qx reload calls; then exit 1; fi
+  if grep -qx reload calls; then exit 1; fi
   echo "PASS R1 rejected $scenario"
 done
 exit "$failed"
