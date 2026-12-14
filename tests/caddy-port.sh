@@ -18,8 +18,18 @@ is_root() { :; }
 detect_system() { OS_ID=debian; }
 port_in_use() { return 1; }
 sleep() { :; }
-check_mihomo_config() { :; }
+if [[ ${VALIDATE_LIVE_TOOLS:-} == 1 ]]; then
+  MIHOMO_BIN=$(command -v mihomo)
+  CADDY_BIN=$(command -v caddy)
+  CADDY_XDG=$root/caddy-data
+  echo 'Validating staged YAML and JSON with real Mihomo and Caddy'
+else
+  check_mihomo_config() { :; }
+fi
 check_caddy_config() {
+  if [[ ${VALIDATE_LIVE_TOOLS:-} == 1 ]]; then
+    XDG_DATA_HOME=$CADDY_XDG XDG_CONFIG_HOME=$CADDY_XDG "$CADDY_BIN" validate --config "$CADDY_CONF" >/dev/null 2>&1 || return 1
+  fi
   if [[ $CADDY_CONF != "$root/caddy.json" ]]; then
     echo validate-proposal >>trace
     cmp -s expected "$CADDY_CONF" || return 1
@@ -87,6 +97,7 @@ PY
       if [[ $kind == vless ]]; then cmp -s yaml-before "$MIHOMO_CONF"; fi
       if [[ $case_name == rollback ]]; then
         grep -qx 'start caddy' trace
+        if [[ $kind == vless ]]; then grep -qx 'start mihomo' trace; fi
         grep -q 已恢复 view
       elif grep -Eq '^(start|stop|restart|enable|disable|daemon-reload)' trace; then
         echo "FAIL preflight cycled a service"

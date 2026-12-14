@@ -727,7 +727,7 @@ check_mihomo_config() {
 restart_mihomo() {
   check_mihomo_config || return 1
   systemctl enable mihomo >/dev/null 2>&1
-  systemctl restart mihomo
+  systemctl restart mihomo || { print_error "Mihomo 重启失败"; return 1; }
   sleep 2
   if systemctl is-active --quiet mihomo; then
     print_ok "Mihomo 运行中"
@@ -882,7 +882,7 @@ check_caddy_config() {
 restart_caddy() {
   check_caddy_config || return 1
   systemctl enable caddy >/dev/null 2>&1
-  systemctl restart caddy
+  systemctl restart caddy || { print_error "Caddy 重启失败"; return 1; }
   sleep 2
   if systemctl is-active --quiet caddy; then
     print_ok "Caddy 运行中"
@@ -1414,7 +1414,8 @@ install_deployment() {
     fi
   fi
 
-  mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR" || return 1
+  mkdir -p "$STATE_DIR" && [[ -O $STATE_DIR && ! -L $STATE_DIR ]] &&
+    chmod 700 "$STATE_DIR" || return 1
   if (( initial || reinstall )); then install_deps || return 1; fi
   if (( reinstall )); then
     if [[ $requested != reader ]]; then check_saved_proxy || return 1; fi
@@ -2391,9 +2392,9 @@ def policy_matches(wanted, active):
     if len(wanted) != len(active):
         return False
     for rule, current in zip(wanted, active):
-        # Commas inside logical predicates do not separate rule arguments.
-        parts = [part.strip() for part in rule.rsplit(")", 1)[-1].split(",")]
-        while parts and parts[-1] in ("no-resolve", "src"):
+        # Read the adapter from the end, past nested logical predicates.
+        parts = [part.strip() for part in rule.split(",")]
+        while len(parts) > 3 and parts[-1] in ("no-resolve", "src"):
             parts.pop()
         if not parts or current.get("proxy") != parts[-1]:
             return False
@@ -2422,7 +2423,7 @@ def reload_service(pid, text, port, changed):
     with ExitStack() as stack:
         if private:
             parent = path.parent.stat()
-            require(parent.st_uid == 0 and not parent.st_mode & 0o077)
+            require(parent.st_uid == 0 and not parent.st_mode & 0o077 and not path.parent.is_symlink())
             expected = [rule.value for rule in root["rules"].value] if "rules" in root else []
             previous = None
             try:

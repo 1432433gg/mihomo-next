@@ -180,9 +180,8 @@ save_info
 # Exercise real application, with both the credentials and port held fixed.
 # This extra SOCKS entry point is only for observing the test policy.
 echo 'socks-port: 19775' >>"$MIHOMO_CONF"
-if ! grep -q '^external-controller-unix:' "$MIHOMO_CONF"; then
-  echo "external-controller-unix: $STATE_DIR/mihomo.sock" >>"$MIHOMO_CONF"
-fi
+grep -Fxq "external-controller-unix: $STATE_DIR/mihomo.sock" "$MIHOMO_CONF"
+[[ $(stat -c %a "$STATE_DIR") == 700 ]]
 start
 policy() {
   python3 - "$1" <<'PY'
@@ -235,6 +234,22 @@ for hook in dropped suppress genuine; do
 done
 if (( missed )); then echo "FAIL routing-only read without apply"; exit 1; fi
 echo "PASS routing-only dropped, unrelated read, genuine apply and retry"
+# A legacy file can be reloaded but cannot prove a routing-only change
+# without a new private endpoint. Preserve the edit and support opting in.
+sed -i '/^external-controller-unix:/d;s/MATCH,REJECT/MATCH,DIRECT/' "$MIHOMO_CONF"
+cp "$MIHOMO_CONF" "$root/legacy"
+cp "$INFO_FILE" "$root/prior"
+sync_connection >"$root/output"
+grep -q 同步失败 "$root/output"
+cmp -s "$INFO_FILE" "$root/prior"
+cmp -s "$MIHOMO_CONF" "$root/legacy"
+sleep 1
+sed -i "1i external-controller-unix: $STATE_DIR/mihomo.sock" "$MIHOMO_CONF"
+sync_connection >"$root/output"
+grep -q 同步成功 "$root/output"
+policy DIRECT
+[[ $(systemctl show -p MainPID --value mihomo) == "$pid" ]]
+echo 'PASS legacy unverified policy retained, private socket retry confirmed without restart'
 custom trap
 sync_connection >"$root/output"
 grep -q 同步成功 "$root/output"
