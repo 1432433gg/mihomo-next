@@ -230,7 +230,7 @@ probe_request() {
     edition=${edition##*-}
   else
     echo probe-remote >>"$calls"
-    [[ $2 == "$remote_secret" && ${offline:-0} == 0 ]] || return 1
+    [[ $1 == http://remote.invalid:8050 && $2 == "$remote_secret" && ${offline:-0} == 0 ]] || return 1
     edition=full
   fi
   if [[ ${reply:-} ]]; then printf '%s\n%s' "$reply" "${code:-200}"
@@ -548,7 +548,6 @@ SCRIPT_DIR=$repo
 
 for entry in plugin standalone; do
   if [[ $entry == plugin ]]; then validator=${COMPOSE_V2:-}; else validator=${COMPOSE_V1:-}; fi
-  source "$repo/tests/webview-cases.sh"
   reset webview
   SCRIPT_DIR=$repo
   run_ok $'3\nexample.invalid\n443'
@@ -681,5 +680,6 @@ for entry in plugin standalone; do
   }
   test_images reader 5 webview 1.3.0 1.3.1
   test_images webview $'6\n1' reader 2.0.1 2.0.2
+  source "$repo/tests/webview-cases.sh"
   SCRIPT_DIR=$repo
 done

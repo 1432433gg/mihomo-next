@@ -93,7 +93,7 @@ unset code
 offline=1
 sync_page 3 失败
 offline=0
-for invalid in 'WEBVIEW_INTERACTIVE_TOKEN=' 'REMOTE_WEBVIEW_URL=https://bad.invalid' \
+for invalid in 'WEBVIEW_INTERACTIVE_TOKEN=' 'REMOTE_WEBVIEW_URL=' \
   'REMOTE_WEBVIEW_URL=http://example.invalid:99999' 'REMOTE_WEBVIEW_URL=https://x.invalid/?q' \
   'REMOTE_WEBVIEW_URL=http://webview:8050' 'REMOTE_WEBVIEW_URL=$(touch bad)'; do
   propose_remote
