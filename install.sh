@@ -422,7 +422,10 @@ load_info() {
   fi
   safe_workspace || return 1
   DEPLOYMENT=未安装
-  [[ -e $INFO_FILE ]] || return 0
+  if [[ ! -e $INFO_FILE ]]; then
+    [[ ! -e $VERSION_FILE && ! -e $WEB_COMPOSE ]] || return 1
+    return 0
+  fi
   [[ -f $INFO_FILE && ! -L $INFO_FILE ]] || return 1
   while IFS= read -r line || [[ -n $line ]]; do
     [[ $line == *=* ]] || return 1
@@ -1110,6 +1113,22 @@ read_pair() {
   fi
 }
 
+# Compare the real container environment without putting keys on a command
+# line. This also detects a stale container or a Compose interpolation error.
+reader_pair_matches() {
+  { printf '%s\n%s\n' "$endpoint" "$effective_key"
+    docker inspect -f '{{json .Config.Env}}' reader-next
+  } | python3 -IB -c '
+import json,sys
+url, key = [sys.stdin.readline().rstrip("\n") for _ in range(2)]
+env = json.load(sys.stdin)
+for name, expected in [("REMOTE_WEBVIEW_URL",url), ("WEBVIEW_INTERACTIVE_TOKEN",key)]:
+    actual = [s.split("=",1)[1] for s in env if s.startswith(name+"=")]
+    if actual != ([expected] if expected else []):
+        sys.exit(1)
+' 2>/dev/null
+}
+
 # curl reads the header from stdin. Reader's runtime includes curl. A stopped
 # Reader can be paired using its image on the same network, without starting it.
 probe_request() {
@@ -1194,7 +1213,8 @@ owned_service() {
   if [[ $2 == 0 ]]; then
     [[ -z $rows ]] && ! docker inspect "$name" >/dev/null 2>&1
   else
-    [[ $rows == "$name $service" && -s $STATE_DIR/$service/docker-compose.yaml ]]
+    [[ $rows == "$name $service" && -s $STATE_DIR/$service/docker-compose.yaml ]] &&
+      [[ $(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$name") == "$STATE_DIR/$service" ]]
   fi
 }
 
@@ -1203,7 +1223,12 @@ inspect_image() {
   title=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.title"}}' "$id") || return 1
   version=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$id") || return 1
   version=${version#v}
-  [[ $title == "$service-next" && $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  # Earlier official Reader images have a version label but no OCI title.
+  if [[ $title != "$service-next" ]]; then
+    [[ $service == reader && -z $endpoint && ( -z $title || $title == "<no value>" ) ]] &&
+      version_gt 1.3.0 "$version" || return 1
+  fi
   if [[ $service == webview ]]; then
     edition=$(docker image inspect -f '{{index .Config.Labels "io.webview-next.edition"}}' "$id") || return 1
     [[ $tag == "$version-$edition" && $tag =~ ^2\.[0-9]+\.[0-9]+-(lite|full)$ ]]
@@ -1316,8 +1341,9 @@ apply_service() {
 deploy_projects() (
   umask 077
   local action=$1 target=${2:-} completion=${3:-save-info} explicit=${4:-0}
+  local stop_local=0
   local saved_tag=$WEBVIEW_TAG
-  local work next backup service path details desired image_id version pulled="" committed=0
+  local work next backup service path details desired image_id pulled="" committed=0
   local have_reader=0 have_web=0 change_reader=0 change_web=0 first_reader=0 first_web=0
   local endpoint effective_key remote_url remote_key local_key bind listen_port old_remote old_port
   local -A old_id=() old_run=() old_ref=() touched=() refs=() ids=()
@@ -1365,7 +1391,7 @@ deploy_projects() (
     if [[ $service == reader ]]; then (( have_reader )) || continue
     else (( have_web )) || continue; fi
     details=$(docker inspect -f '{{.Config.Image}} {{.Image}} {{.State.Running}}' "$service-next") || return 1
-    read -r old_ref[$service] old_id[$service] old_run[$service] <<<"$details"
+    read -r 'old_ref[$service]' 'old_id[$service]' 'old_run[$service]' <<<"$details"
     [[ -n ${old_id[$service]} && ${old_run[$service]} =~ ^(true|false)$ ]] || return 1
     refs[$service]=${old_ref[$service]} ids[$service]=${old_id[$service]}
     if [[ $service == reader ]]; then
@@ -1424,13 +1450,15 @@ deploy_projects() (
   fi
   if [[ $action == remote && -n $old_remote && -z $remote_url ]] && has_webview; then change_web=1; fi
   if has_webview && ! has_reader; then
+    [[ $listen_port != 80 && $listen_port != "$READER_PORT" && $listen_port != "$CADDY_TLS_PORT" ]] || return 1
     [[ $listen_port != "$SS_PORT" ]] || return 1
     if [[ $listen_port != "$old_port" ]] && port_in_use "$listen_port"; then
       print_error "端口 $listen_port 已被占用"
       return 1
     fi
   fi
-  if (( change_web )); then render_service "$next" webview || return 1; fi
+  if [[ $action == remote && -n $remote_url && -z $old_remote ]] && has_webview; then stop_local=1; fi
+  if (( change_web || stop_local )); then render_service "$next" webview || return 1; fi
   if (( change_reader )); then render_service "$next" reader || return 1; fi
   if [[ ${ids[reader]:-} && $action != reader ]]; then
     inspect_image reader "${ids[reader]}" "$READER_VERSION" || return 1
@@ -1477,18 +1505,18 @@ deploy_projects() (
   fi
   if (( change_reader )); then
     # The first Reader has no network namespace until Compose starts it.
-    if (( have_reader )) && [[ $endpoint == "$LOCAL_URL" ]]; then
+    if (( have_reader )) && [[ $endpoint == "$LOCAL_URL" && -f $backup/reader/.reader.env ]]; then
       [[ $(probe_pair "$endpoint" "$effective_key" apply) == "${WEBVIEW_TAG##*-}" ]] || return 1
     fi
     apply_service reader "${old_run[reader]:-true}" || return 1
   fi
+  if (( change_reader )); then reader_pair_matches || return 1; fi
   if [[ $endpoint == "$LOCAL_URL" && ${web_run:-true} == true ]] && (( change_reader || change_web )); then
     [[ $(probe_pair "$endpoint" "$effective_key" apply) == "${WEBVIEW_TAG##*-}" ]] || return 1
   elif [[ $action == remote && -n $remote_url ]]; then
     probe_pair "$remote_url" "$remote_key" apply >/dev/null || return 1
-    if has_webview && [[ -z $old_remote ]]; then
+    if (( stop_local )); then
       # No local stop before Reader has authenticated against the new target.
-      render_service "$next" webview && apply_file webview/docker-compose.yaml || return 1
       touched[webview]=1
       compose_service webview stop && apply_service webview false || return 1
     fi
@@ -1662,6 +1690,14 @@ apply_ingress() (
 # Test the saved ports as well, even if the other service is stopped.
 require_free_port() {
   local port=$1 owner=${2:-} pid listeners
+  if has_webview && ! saved_reader && [[ -z $owner ]]; then
+    local listener
+    listener=$(pair_data listener "$WEBVIEW_DIR/.listener.env") || return 1
+    if [[ $port == "${listener##* }" ]]; then
+      print_error "端口 $port 已留给 WebView"
+      return 1
+    fi
+  fi
   if [[ $port != "$SS_PORT" && $port != "$READER_PUBLIC_PORT" ]] && ! port_in_use "$port"; then
     return 0
   fi
@@ -1942,9 +1978,13 @@ ensure_engine() {
 update_webview() (
   local edition=$1 target explicit=1
   read -rp "请输入 WebView 版本号 [回车=最新版]：" target || return 1
+  if [[ -n $target && ! $target =~ ^v?2\.[0-9]+\.[0-9]+$ ]]; then
+    print_error "WebView 版本无效"
+    return 1
+  fi
   if [[ ! -e $INFO_FILE ]]; then
     mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR" || return 1
-    install_deps && disable_firewall && configure_chrony || return 1
+    install_deps || return 1
   fi
   if [[ -z $target ]]; then
     explicit=0
@@ -1952,6 +1992,7 @@ update_webview() (
   fi
   target=${target#v}
   [[ $target =~ ^2\.[0-9]+\.[0-9]+$ ]] || { print_error "WebView 版本无效"; return 1; }
+  if [[ ! -e $INFO_FILE ]]; then disable_firewall && configure_chrony || return 1; fi
   ensure_engine && deploy_projects webview "$target-$edition" save-info "$explicit" || return 1
   print_ok "WebView ${edition^} $target 安装完成"
 )
@@ -1991,7 +2032,7 @@ pair_page() {
       else
         pair_field 地址 "$endpoint"
         pair_field 密钥 "$effective_key"
-        if owned_service reader 1 && edition=$(probe_pair "$endpoint" "$effective_key"); then
+        if owned_service reader 1 && reader_pair_matches && edition=$(probe_pair "$endpoint" "$effective_key"); then
           pair_field 类型 "${edition^}"
           echo -e "状态：${Green}连接正常${Font}"
         else

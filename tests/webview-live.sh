@@ -40,7 +40,14 @@ check_host "$(mapping)" "$local_key"
 if check_host 127.0.0.1:8050 "$old_key" || check_host "$(mapping)" "$old_key"; then exit 1; fi
 echo "PASS replacement $(mapping) old binding and credential rejected"
 restart_engine() {
-  sudo systemctl restart docker
+  if [[ ${1:-} == cold ]]; then
+    sudo systemctl stop docker.service docker.socket
+    sudo systemctl stop containerd.service
+    sudo systemctl start containerd.service docker.service
+    echo 'Simulated boot: cold start of containerd and Docker'
+  else
+    sudo systemctl restart docker
+  fi
   for i in {1..60}; do
     if docker info >/dev/null 2>&1; then return 0; fi
     sleep 1
@@ -95,7 +102,7 @@ deploy_projects webview 2.0.0-full save-info 1
 load_info
 check_service webview false
 [[ $(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' webview-next) == no ]]
-restart_engine
+restart_engine cold
 check_service reader true
 check_service webview false
 docker inspect -f '{{json .Config.Env}}' reader-next | grep -Fq 'REMOTE_WEBVIEW_URL=http://peer:8050'
@@ -108,7 +115,7 @@ check_service webview false
 cp "$repo/reader/webview.env" "$REMOTE_FILE"
 deploy_projects remote
 check_target lite "$TOKEN_FILE"
-restart_engine
+restart_engine cold
 check_service reader true
 check_service webview true
 check_target lite "$TOKEN_FILE"

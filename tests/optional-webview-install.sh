@@ -101,7 +101,12 @@ docker() {
       else
         local tag=${5##*:}
         case "$4" in
-          *image.title*) [[ $5 == *webview-next* ]] && echo webview-next || echo reader-next ;;
+          *image.title*)
+            case $5 in
+              *webview-next*) echo webview-next ;;
+              *reader-next:1.2.*) echo '<no value>' ;;
+              *) echo reader-next ;;
+            esac ;;
           *image.version*)
             if [[ $tag == latest-* ]]; then echo 1.3.0; else echo "${tag%%-*}"; fi ;;
           *edition*) tag=${tag#*-}; echo "${wrong_edition:-${tag%%-*}}" ;;
@@ -127,6 +132,7 @@ docker() {
       [[ -f $STATE_DIR/$service.container ]] || return 1
       read -r ref id running health generation <"$STATE_DIR/$service.container"
       case "$format" in
+        *project.working_dir*) echo "$STATE_DIR/$service" ;;
         *com.docker.compose.project*) echo reader-next ;;
         *State.Health*)
           if [[ -f $STATE_DIR/check-first-attach-readiness ]]; then
@@ -220,6 +226,8 @@ mock_compose() {
 
 
 
+# The live test runs the actual Docker environment readback.
+reader_pair_matches() { [[ ! -e $root/readback-error ]]; }
 probe_request() {
   local edition
   if [[ $1 == "$LOCAL_URL" ]]; then

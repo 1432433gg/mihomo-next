@@ -113,6 +113,10 @@ sync_page 3 失败
 rm "$root/invalid-config"
 echo startup >"$STATE_DIR/fail-reader"
 sync_page 3 失败
+touch "$root/readback-error"
+sync_page 3 失败
+rm "$root/readback-error"
+if has 'compose stop' "$calls"; then fail 'premature stop'; fi
 touch "$root/fail-stop"
 sync_page 3 失败
 rm "$root/fail-stop"
@@ -191,3 +195,44 @@ mv "$root/safe" "$TOKEN_FILE"
 echo '1.1.2' >"$VERSION_FILE"
 unchanged $'4\n2\n1\n'
 echo "PASS $entry invalid and busy ports, labels, missing template, symlink and legacy refusal"
+
+reset recovery-error
+run_ok $'4\n1\n1\n'
+(
+  replace_service() { return 1; }
+  run_fail $'4\n2\n2\n2.0.0'
+  has '自动恢复未完成' "$root/output"
+  [[ -d $(find "$STATE_DIR" -name '.projects.*' -type d -print -quit) ]]
+)
+echo "PASS $entry incomplete recovery reports private backup"
+reset legacy-reader
+READER_INSTALL_VERSION=1.2.7
+run_ok $'3\nexample.invalid\n443'
+unset READER_INSTALL_VERSION
+run_fail $'4\n6\n1\n2.0.0'
+has '请先更新 Reader' "$root/output"
+[[ ! -f $VERSION_FILE ]]
+run_ok $'4\n5\n1.3.0'
+run_ok $'4\n6\n1\n2.0.0'
+run_fail $'4\n5\n1.2.7'
+has 'reader-next:1.3.0' "$COMPOSE_FILE"
+echo "PASS $entry older unpaired Reader, pairing guard and upgrade"
+(
+  for named in x86_64 aarch64; do
+    uname() { echo "$named"; }
+    OS_RELEASE_FILE="$root/os"
+    printf 'ID=debian\nVERSION_ID=10\nVERSION_CODENAME=buster\n' >"$OS_RELEASE_FILE"
+    # Reload the production detector without exercising any host changes.
+    source "$repo/install.sh"
+    OS_RELEASE_FILE="$root/os"
+    detect_system
+    if [[ $named == x86_64 ]]; then [[ $ARCH == amd64 && $MIHOMO_ARCH == amd64-compatible ]]
+    else [[ $ARCH == arm64 && $MIHOMO_ARCH == arm64 ]]; fi
+    echo "PASS $entry $named selected $ARCH / $MIHOMO_ARCH"
+  done
+)
+reset kernel
+run_ok $'7\n0\n0'
+has '安装 Linux Generic' "$root/output"
+has '安装 Linux Cloud' "$root/output"
+[[ $(grep -c 一键安装脚本 "$root/output") == 2 ]]
