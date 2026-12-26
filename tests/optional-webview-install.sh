@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Set COMPOSE_V1 and COMPOSE_V2 to validator executable paths to run real config checks.
 set -euo pipefail
+trap 'echo "FAIL fixture line $LINENO ($entry $name)" >&2' ERR
 repo=$(cd "$(dirname "$0")/.." && pwd)
 source "$repo/install.sh"
 root=$(mktemp -d)
@@ -185,6 +186,7 @@ mock_compose() {
       fi
       health=running
       if [[ $service == webview ]]; then health=healthy; fi
+      if [[ $running == false ]]; then health=exited; fi
       ((generation+=1))
       if [[ -f $STATE_DIR/fail-$service ]]; then
         read -r health_failure <"$STATE_DIR/fail-$service"
@@ -589,6 +591,8 @@ for entry in plugin standalone; do
   requests webview/docker-compose.yaml webview/webview-seccomp.json
   [[ $(<"$VERSION_FILE") == 2.0.1-lite ]]
   cmp "$TOKEN_FILE" "$root/token"
+  has '2.0.1-lite-default false exited' "$STATE_DIR/webview.container"
+  sed -i 's/ false exited / true healthy /' "$STATE_DIR/webview.container"
   run_ok $'4\n5\n1.3.0'
   requests reader/docker-compose.yaml
   touch "$root/fail-caddy"
