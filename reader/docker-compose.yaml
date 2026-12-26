@@ -8,8 +8,13 @@ services:
     volumes:
       - reader-data:/app/storage
     env_file:
-      - reader.env
+      - .reader.env
+{{PAIRING}}
     logging:
       driver: none
 volumes:
   reader-data:
+networks:
+  default:
+    external: true
+    name: mihomo-next-render

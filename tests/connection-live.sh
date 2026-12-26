@@ -258,7 +258,7 @@ paired() {
     sha256sum -c --status "$root/hashes"
     [[ $(stat -c %a "$INFO_FILE") == 600 && ! -e $root/leak ]]
     sed -n '/^正在同步最新信息……/,/返回主菜单/p' "$root/view" |
-      sed -E 's/^(密码|UUID|公钥（public-key）)：.*/\1：[redacted]/'
+      sed -E 's/^(密码|UUID|公钥|Short ID)：.*/\1：[redacted]/'
     assert_passive
     echo "PASS $PROXY MATCH,$policy no client or socket, PID $pid, 0600, unchanged hashes, $(paste -sd ',' "$root/trace")"
   done

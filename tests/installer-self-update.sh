@@ -12,7 +12,7 @@ export SELF_UPDATE_URL="https://raw.githubusercontent.com/1432433gg/mihomo-next/
 
 git -C "$repo" show "$baseline:install.sh" >"$SELF_UPDATE_INSTALLER"
 grep -Fx 'SCRIPT_VERSION="1.1.2"' "$SELF_UPDATE_INSTALLER"
-grep -Fx 'SCRIPT_VERSION="1.2.3"' "$SELF_UPDATE_DOWNLOAD"
+grep -Fx 'SCRIPT_VERSION="1.3.0"' "$SELF_UPDATE_DOWNLOAD"
 [[ ! -e $scratch/.git ]]
 
 cat >"$scratch/host-fixture.sh" <<'FIXTURE'
@@ -58,11 +58,14 @@ run_upgrade() {
 mkdir state
 printf 'PROXY=\nDOMAIN=example.invalid\nREADER_PUBLIC_PORT=443\nREADER_VERSION=latest\n' >state/deployment.conf
 cp state/deployment.conf saved
-for old in 1.1.2 1.2.0 1.2.1; do
+for old in 1.1.2 1.2.0 1.2.1 1.2.3; do
   input=3
   if [[ $old == 1.2.0 ]]; then
     git -C "$repo" show 21eb278833060d29d422315c983fbc1b642f0694:install.sh >"$SELF_UPDATE_INSTALLER"
     input=0
+  elif [[ $old == 1.2.3 ]]; then
+    git -C "$repo" show 57aae599aff49467ef9c3bc33f64cecd61dd06b5:install.sh >"$SELF_UPDATE_INSTALLER"
+    input=9
   elif [[ $old == 1.2.1 ]]; then
     git -C "$repo" show 7a8af7c5398e711ca4c05f4dc51fc7e1a53a30dd:install.sh >"$SELF_UPDATE_INSTALLER"
     input=9
@@ -70,8 +73,8 @@ for old in 1.1.2 1.2.0 1.2.1; do
   : >"$SELF_UPDATE_TRACE"
   run_upgrade "$input" upgrade.log
   cmp "$SELF_UPDATE_INSTALLER" "$SELF_UPDATE_DOWNLOAD"
-  grep -F "已从 $old 升级到 1.2.3" upgrade.log
-  printf 'launch %s\ndownload %s\nreplace %s\nlaunch 1.2.3\n' \
+  grep -F "已从 $old 升级到 1.3.0" upgrade.log
+  printf 'launch %s\ndownload %s\nreplace %s\nlaunch 1.3.0\n' \
     "$old" "$SELF_UPDATE_URL" "$SELF_UPDATE_INSTALLER" >expected
   diff -u expected "$SELF_UPDATE_TRACE"
   cmp state/deployment.conf saved
@@ -81,12 +84,12 @@ done
 : >"$SELF_UPDATE_TRACE"
 run_upgrade 9 current.log
 cmp "$SELF_UPDATE_INSTALLER" "$SELF_UPDATE_DOWNLOAD"
-grep -F '已是最新版本 1.2.3' current.log
-printf 'launch 1.2.3\ndownload %s\n' "$SELF_UPDATE_URL" >expected
+grep -F '已是最新版本 1.3.0' current.log
+printf 'launch 1.3.0\ndownload %s\n' "$SELF_UPDATE_URL" >expected
 diff -u expected "$SELF_UPDATE_TRACE"
 : >"$SELF_UPDATE_TRACE"
 run_upgrade 0 exit.log
-printf 'launch 1.2.3\n' >expected
+printf 'launch 1.3.0\n' >expected
 diff -u expected "$SELF_UPDATE_TRACE"
 cmp state/deployment.conf saved
 echo "Requested URL $SELF_UPDATE_URL"

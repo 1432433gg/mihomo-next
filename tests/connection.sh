@@ -47,7 +47,7 @@ view() {
   sed -E 's/\x1B\[[0-9;]*[mK]//g' "$out" >plain
 }
 redact() {
-  sed -E '/^(UUID|公钥|密码|short-id|SNI|地址（|访问地址)/s/：.*/：[redacted]/' plain
+  sed -E '/^(UUID|公钥|密码|Short ID|SNI|地址（|访问地址)/s/：.*/：[redacted]/' plain
 }
 check_saved() {
   local field
@@ -57,18 +57,20 @@ check_saved() {
 }
 view $'\nX\n10\n0\n9'
 [[ $(grep -c '请输入正确的数字' plain) == 3 && ! -s calls && ! -s parser ]]
-grep -Fq $'\033[31m[1.2.3]\033[0m' "$out"
+grep -Fq $'\033[31m[1.3.0]\033[0m' "$out"
 grep -Fq $'\033[32m0.\033[0m  退出脚本' "$out"
 grep -Fq '   当前部署：未安装' plain
 head -n 19 plain
 menu </dev/null >"$out"
 os=ubuntu
 view 0
-grep -F '更新 Linux 内核（仅 Debian）' plain
+grep -F '更新 Linux 内核' plain
 if menu <<<7 >"$out" 2>&1; then exit 1; fi
 grep -q '仅支持 Debian' "$out"
 os=debian
-for choice in 4 5 6; do
+view 4
+grep -Fq "1.  管理 WebView" plain
+for choice in 5 6; do
   view "$choice"
   grep -q '请先通过菜单' plain
 done
@@ -105,7 +107,7 @@ PY
     cp old "$INFO_FILE"
     view 5
     check_saved
-    if grep -Eq '密码：|UUID：|访问地址：|端口：|公钥|short-id|https://reader.invalid' plain; then exit 1; fi
+    if grep -Eq '密码：|UUID：|访问地址：|端口：|公钥|Short ID|https://reader.invalid' plain; then exit 1; fi
     [[ ! -s calls && ! -s parser ]]
     for label in 时间同步 当前时间 'Linux 内核' 拥塞控制; do grep -q "^$label：" plain; done
     if [[ $kind == reader ]]; then
@@ -114,7 +116,8 @@ PY
     if [[ $kind == ss ]]; then
       if grep -Eq '^(Reader|Caddy|WebView|Docker|SSL 证书)：' plain; then exit 1; fi
     else
-      for label in Reader Caddy WebView Docker 'SSL 证书'; do grep -q "^$label：" plain; done
+      if grep -q '^WebView：' plain; then exit 1; fi
+      for label in Reader Caddy Docker 'SSL 证书'; do grep -q "^$label：" plain; done
     fi
     if [[ $port == 443 ]]; then sed -n '/^—————— 查看 Deployment/,$p' plain; fi
 
@@ -130,7 +133,7 @@ PY
       grep -Fq $'\033[32m1.\033[0m  同步最新信息' "$out"
       if [[ $kind == vless ]]; then
         [[ $(<plain) == *"$UUID"* && $(<plain) == *"$PUBLIC_KEY"* && $(<plain) != *"$PRIVATE_KEY"* ]]
-        grep -Fq 'short-id：（空）' plain
+        grep -Fq 'Short ID：（空）' plain
       else
         [[ $(<plain) == *"$SS_PASSWORD"* ]]
         grep -Fq $'\033[36m192.0.2.1\033[0m' "$out"

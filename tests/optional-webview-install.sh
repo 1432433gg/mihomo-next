@@ -7,7 +7,7 @@ root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 export COMPOSE_ANSI=never
 
-fail() { echo "FAIL $entry $name: $*" >&2;  exit 1; }
+fail() { grep -E '错误|FAIL|unbound variable|No such file|line [0-9]+' "$root/output" >&2 || :; echo "FAIL $entry $name: $*" >&2;  exit 1; }
 has() { grep -Fq -- "$1" "$2"; }
 reset() {
   name=$1
@@ -39,7 +39,7 @@ detect_system() { OS_ID=$fixture_os; OS_CODENAME=bookworm; }
 install_deps() { echo install-deps >>"$calls"; }
 domain_check() { [[ $DOMAIN == example.invalid ]]; }
 configure_chrony() { echo sync >>"$calls"; configure_chrony_file "$root/chrony"; }
-disable_firewall() { :; }
+disable_firewall() { echo firewall >>"$calls"; }
 install_docker() { echo docker-install >>"$calls"; }
 install_mihomo() { echo "install-mihomo $*" >>"$calls"; }
 install_caddy() { echo "install-caddy $*" >>"$calls"; }
@@ -74,7 +74,7 @@ time_sync_state() { echo fixture; }
 now_time() { echo fixture; }
 cert_exists() { return 1; }
 congestion_state() { echo fixture; }
-github_latest_tag() { echo "latest $1" >>"$calls"; echo "${fixture_latest:-v1.1.0}"; }
+github_latest_tag() { echo "latest $1" >>"$calls"; echo "${fixture_latest:-v2.0.0}"; }
 
 image_id() {
   if [[ -f $STATE_DIR/${1##*:}.tag ]]; then
@@ -89,7 +89,7 @@ docker() {
     compose) shift; [[ $entry == plugin ]] && mock_compose "$@" ;;
     pull)
       echo "pull $2" >>"$calls"
-      [[ $2 != *:missing ]] && echo "sha256:${2##*/}-${fixture_digest:-default}" >"$STATE_DIR/${2##*:}.tag"
+      [[ $2 != *:missing && $2 != *:2.9.9-* && $2 != *:1.9.9 ]] && echo "sha256:${2##*/}-${fixture_digest:-default}" >"$STATE_DIR/${2##*:}.tag"
       ;;
     image)
       if [[ $2 == tag ]]; then
@@ -97,23 +97,29 @@ docker() {
       elif [[ $4 == '{{.Id}}' ]]; then
         image_id "$5"
       else
-        echo "label $5" >>"$calls"
-        case "$5" in
-          *reader-next:latest-*|*reader-next:1.2.1-*|*reader-next:1.2.6-*) echo 1 ;;
-          *) echo '<no value>' ;;
+        local tag=${5##*:}
+        case "$4" in
+          *image.title*) [[ $5 == *webview-next* ]] && echo webview-next || echo reader-next ;;
+          *image.version*)
+            if [[ $tag == latest-* ]]; then echo 1.3.0; else echo "${tag%%-*}"; fi ;;
+          *edition*) tag=${tag#*-}; echo "${wrong_edition:-${tag%%-*}}" ;;
         esac
       fi
       ;;
     info) echo '["name=seccomp,profile=builtin"]' ;;
+    network) echo 1 ;;
     ps)
-      if [[ -f $STATE_DIR/webview.container ]]; then echo 'webview-id False'; fi
+      case "$*" in
+        *project=reader-next*) if [[ -f $STATE_DIR/reader.container ]]; then echo 'reader-next reader'; fi ;;
+        *project=webview-next*) if [[ -f $STATE_DIR/webview.container ]]; then echo 'webview-next webview'; fi ;;
+      esac
       ;;
     inspect)
       local format="" service ref id running health generation
       if [[ $2 == -f ]]; then format=$3; shift 2; fi
       case "$2" in
         reader-next|reader-id) service=reader ;;
-        webview-id) service=webview ;;
+        webview-next|webview-id) service=webview ;;
         *) return 1 ;;
       esac
       [[ -f $STATE_DIR/$service.container ]] || return 1
@@ -146,22 +152,23 @@ docker() {
 docker-compose() { mock_compose "$@"; }
 mock_compose() {
   if [[ $1 == version ]]; then return 0; fi
-  [[ $1 == -p && $2 == reader-next && $3 == -f ]] || return 1
-  local file=$4 service ref id old_running health running generation=0 cli_path=$4
+  [[ $1 == -p && $2 =~ ^(reader|webview)-next$ && $3 == -f ]] || return 1
+  local project=$2 file=$4 service ref id old_running health running generation=0 cli_path=$4
   shift 4
   service=${!#}
   case "$1" in
     config)
+      if [[ -f $root/invalid-config ]]; then return 1; fi
       if [[ -n $validator ]]; then
         if command -v cygpath >/dev/null; then cli_path=$(cygpath -aw "$file"); fi
-        "$validator" -p reader-next -f "$cli_path" "$@" 2>>"$calls"
+        "$validator" -p "$project" -f "$cli_path" "$@" 2>>"$calls"
       else
-        has '  reader:' "$file"
+        has "  ${project%-next}:" "$file"
       fi
       ;;
     up)
       echo "compose $*" >>"$calls"
-      [[ $* == "up -d --no-deps --force-recreate $service" || $* == "up -d --no-deps $service" || $* == "up --no-start --no-deps $service" ]] || return 1
+      [[ $* == "up -d --no-deps --force-recreate $service" || $* == "up -d --no-deps $service" || $* == "up --no-start --no-deps --force-recreate $service" ]] || return 1
       [[ $service == reader || $service == webview ]] || return 1
       ref=$(awk -v service="$service" '
         /^  [^ ]/ { selected = ($1 == service ":") }
@@ -172,7 +179,7 @@ mock_compose() {
       running=true
       if [[ -f $STATE_DIR/$service.container ]]; then
         read -r _ _ old_running _ generation <"$STATE_DIR/$service.container"
-        if [[ $* == *--no-start* ]]; then running=$old_running; fi
+        if [[ $* == *--no-start* ]]; then running=false; fi
       elif [[ $* == *--no-start* ]]; then
         running=false
       fi
@@ -195,6 +202,7 @@ mock_compose() {
       ;;
     stop)
       echo "compose $*" >>"$calls"
+      if [[ -f $root/fail-stop ]]; then return 1; fi
       sed -i -E 's/ (true|false) [^ ]* / false exited /' "$STATE_DIR/$service.container"
       ;;
     rm)
@@ -206,6 +214,24 @@ mock_compose() {
 }
 
 
+
+probe_request() {
+  local edition
+  if [[ $1 == "$LOCAL_URL" ]]; then
+    echo probe-local >>"$calls"
+    has ' true healthy ' "$STATE_DIR/webview.container" || return 1
+    [[ $2 == "$(pair_data token "$WEBVIEW_DIR/.token.env")" ]] || return 1
+    edition=$(awk '{print $1}' "$STATE_DIR/webview.container")
+    edition=${edition##*-}
+  else
+    echo probe-remote >>"$calls"
+    [[ $2 == "$remote_secret" && ${offline:-0} == 0 ]] || return 1
+    edition=full
+  fi
+  printf '%s\n%s' "${reply:-}" "${code:-200}" | {
+    if [[ ${reply:-} ]]; then cat; else printf '{"version":2,"timeout_ms":4000,"edition":"%s"}\n%s' "$edition" "${code:-200}"; fi
+  }
+}
 
 record_files() {
   local dir=${STATE_DIR%/*}
@@ -300,17 +326,26 @@ check_management() {
     sed -n '/^—————— 管理 Deployment ——————$/,/^0\.  返回主菜单$/{ /^——————/!p; }' >"$root/actual-menu"
   diff -u "$root/expected-menu" "$root/actual-menu" || fail management
 }
-mihomo_item='更新 / 指定版本 Mihomo'
+mihomo_item='更新 Mihomo'
 cert_item='重新申请 SSL 证书'
-reader_items=('更新 / 指定版本 Caddy' '更新 / 指定版本 Docker' '更新 / 指定版本 Reader' '安装 / 更新 / 指定版本 WebView')
+reader_items=('更新 Caddy' '更新 Docker' '更新 Reader' '管理 WebView')
 ss_items=('修改 SS 密码' '修改 SS 端口（当前 15000）')
 reset fresh
 run_ok 4
-has '请先通过菜单 1、2 或 3 完成安装' "$root/output"
+check_management '管理 WebView'
+run_ok $'4\n1\n0\n0'
+has '1.' "$root/output"
+has '安装 WebView Lite' "$root/output"
+has '安装 WebView Full' "$root/output"
+for page in 3 4; do
+  run_fail $'4\n1\n'"$page"
+  has '请先安装' "$root/output"
+done
+run_ok 4
 capture fresh
 fixture_os=ubuntu
 run_ok 5
-has '更新 Linux 内核（仅 Debian）' "$root/output"
+has '更新 Linux 内核' "$root/output"
 capture ubuntu
 run_ok $'\ninvalid\n10\n0'
 has '请输入正确的数字' "$root/output"
@@ -321,12 +356,12 @@ mkdir -p "$STATE_DIR"
 echo 'MODE=reality' >"$STATE_DIR/info.conf"
 for choice in 1 2 3 4 5 6; do
   unchanged "$choice"
-  has '这是旧版本的安装，请重装系统后再使用 1.2.3' "$root/output"
+  has '这是旧版本的安装，请重装系统后再使用 1.3.0' "$root/output"
 done
 capture legacy
 
 common=system/chrony-google.conf
-reader=(reader/reader.env reader/docker-compose.yaml caddy/caddy.service caddy/caddy.json)
+reader=(reader/reader.env reader/webview.env reader/docker-compose.yaml caddy/caddy.service caddy/caddy.json)
 ss=(mihomo/shadowsocks-2022.yaml mihomo/mihomo.service)
 vless=(mihomo/vless-reality.yaml mihomo/mihomo.service)
 for name in vless ss reader; do
@@ -373,7 +408,7 @@ for name in vless ss reader; do
   [[ $(grep -c '一键安装脚本' "$root/output") == 2 ]]
   case $name in
     vless)
-      check_management '修改 UUID' '修改端口（当前 443，VLESS 和 Reader 共用）' "$cert_item" "$mihomo_item" "${reader_items[@]}"
+      check_management '修改 VLESS UUID' '修改 VLESS 端口（当前 443，与 Reader 共用）' "$cert_item" "$mihomo_item" "${reader_items[@]}"
       ! has 'UUID：' "$root/output" || fail 'status credentials'
       run_ok $'4\n10\n\n1\n22222222-2222-4222-8222-222222222222'
       requests
@@ -391,7 +426,7 @@ for name in vless ss reader; do
       echo "PASS VLESS diff UUID [redacted] port 443 -> 10443 and redirect only"
       continue ;;
     ss)
-      check_management "${ss_items[@]}" "$mihomo_item"
+      check_management "${ss_items[@]}" "$mihomo_item" '管理 WebView'
       if has 'Docker：' "$root/output"; then fail 'SS shows Docker'; fi
       unchanged $'3\nexample.invalid\n15000'
       run_ok $'3\nexample.invalid\n10443'
@@ -509,7 +544,9 @@ SCRIPT_DIR=$repo
 
 for entry in plugin standalone; do
   if [[ $entry == plugin ]]; then validator=${COMPOSE_V2:-}; else validator=${COMPOSE_V1:-}; fi
+  source "$repo/tests/webview-cases.sh"
   reset webview
+  SCRIPT_DIR=$repo
   run_ok $'3\nexample.invalid\n443'
   requests
   [[ ! -e $WEBVIEW_DIR ]] || fail 'unexpected WebView'
@@ -519,53 +556,53 @@ for entry in plugin standalone; do
   SCRIPT_DIR=$root/download-only
   for failure in startup unhealthy; do
     echo "$failure" >"$STATE_DIR/fail-webview"
-    run_fail $'4\n6\n1.1.0'
+    run_fail $'4\n6\n1\n2.0.0'
     cmp "$COMPOSE_FILE" "$root/before"
     [[ ! -e $VERSION_FILE && ! -e $PROFILE_FILE && ! -e $TOKEN_FILE && ! -e $STATE_DIR/webview.container ]] || fail "$failure cleanup"
     has '已恢复原部署' "$root/output" || fail 'first rollback'
     echo "PASS $entry first attach rollback $failure"
   done
-  run_ok $'4\n6\n'
-  requests webview/docker-compose.webview.yaml webview/webview-seccomp.json
+  run_ok $'4\n6\n1\n'
+  requests webview/docker-compose.yaml webview/webview.env webview/webview-seccomp.json reader/docker-compose.yaml
   grep -Eq '^WEBVIEW_INTERACTIVE_TOKEN=[0-9a-f]{64}$' "$TOKEN_FILE"
-  [[ $(grep -Fc '../webview/verification.env' "$COMPOSE_FILE") == 2 ]]
-  [[ $(<"$VERSION_FILE") == 1.1.0 ]]
+  [[ $(grep -Fc '../webview/.token.env' "$COMPOSE_FILE") == 1 ]]
+  [[ $(<"$VERSION_FILE") == 2.0.0-lite ]]
   cmp "$PROFILE_FILE" "$repo/webview/webview-seccomp.json"
   cp "$TOKEN_FILE" "$root/token"
   cp "$COMPOSE_FILE" "$root/before"
   cp "$STATE_DIR/reader.container" "$root/reader"
   for failure in startup unhealthy; do
     echo "$failure" >"$STATE_DIR/fail-webview"
-    run_fail $'4\n6\n1.1.2'
+    run_fail $'4\n6\n1\n2.0.1'
     cmp "$COMPOSE_FILE" "$root/before"
     cmp "$TOKEN_FILE" "$root/token"
     cmp "$STATE_DIR/reader.container" "$root/reader"
-    has 'webview-next:1.1.0 sha256:webview-next:1.1.0-default true healthy' "$STATE_DIR/webview.container"
-    [[ $(<"$VERSION_FILE") == 1.1.0 ]]
+    has 'webview-next:2.0.0-lite sha256:webview-next:2.0.0-lite-default true healthy' "$STATE_DIR/webview.container"
+    [[ $(<"$VERSION_FILE") == 2.0.0-lite ]]
     echo "PASS $entry update rollback $failure"
   done
   sed -i 's/ true healthy / false exited /' "$STATE_DIR/webview.container"
   echo startup >"$STATE_DIR/fail-webview"
-  run_fail $'4\n6\n1.1.2'
-  has '1.1.0-default false exited' "$STATE_DIR/webview.container"
-  run_ok $'4\n6\nv1.1.2'
-  requests webview/docker-compose.webview.yaml
-  [[ $(<"$VERSION_FILE") == 1.1.2 ]]
+  run_fail $'4\n6\n1\n2.0.1'
+  has '2.0.0-lite-default false exited' "$STATE_DIR/webview.container"
+  run_ok $'4\n6\n1\nv2.0.1'
+  requests webview/docker-compose.yaml webview/webview-seccomp.json
+  [[ $(<"$VERSION_FILE") == 2.0.1-lite ]]
   cmp "$TOKEN_FILE" "$root/token"
-  run_ok $'4\n5\n1.2.1'
-  requests webview/docker-compose.webview.yaml
+  run_ok $'4\n5\n1.3.0'
+  requests reader/docker-compose.yaml
   touch "$root/fail-caddy"
   cp "$COMPOSE_FILE" "$root/before"
   run_fail 3
-  has '已恢复原 Reader 部署' "$root/output"
+  has '已恢复原部署' "$root/output"
   cmp "$COMPOSE_FILE" "$root/before"
   rm "$root/fail-caddy"
   run_ok 3
   cmp "$TOKEN_FILE" "$root/token"
   has 'CUSTOM=kept' "$READER_ENV"
   has 'persistent data' "$STATE_DIR/reader-data"
-  has 'reader-next:1.2.1' "$COMPOSE_FILE"
-  has 'webview-next:1.1.2' "$COMPOSE_FILE"
+  has 'reader-next:1.3.0' "$COMPOSE_FILE"
+  has 'webview-next:2.0.1-lite' "$WEB_COMPOSE"
   run_ok 5
   capture webview
   has 'WebView：' "$root/output"
@@ -601,7 +638,7 @@ for entry in plugin standalone; do
     if [[ $service == reader ]]; then
       echo 'NEW_SETTING=applied' >>"$READER_ENV"
       run_ok "$select"
-      has 'up -d --no-deps reader' "$calls" || fail env
+      has 'up -d --no-deps --force-recreate reader' "$calls" || fail env
       if cmp -s "$target_file" "$root/same"; then fail environment; fi
       echo "PASS $entry changed reader.env $(cat "$target_file")"
     fi
@@ -615,7 +652,7 @@ for entry in plugin standalone; do
     for stage in pull unhealthy persist; do
       fixture_digest=moved
       if [[ $stage == pull ]]; then
-        run_fail "${select}missing"
+        if [[ $service == reader ]]; then run_fail "${select}1.9.9"; else run_fail "${select}2.9.9"; fi
       elif [[ $stage == unhealthy ]]; then
         echo unhealthy >"$STATE_DIR/fail-$service"
         run_fail "$select"
@@ -637,7 +674,7 @@ for entry in plugin standalone; do
     done
     unset fixture_latest fixture_digest
   }
-  test_images reader 5 webview 1.2.1 1.2.6
-  test_images webview 6 reader 1.1.2 1.1.3
+  test_images reader 5 webview 1.3.0 1.3.1
+  test_images webview $'6\n1' reader 2.0.1 2.0.2
   SCRIPT_DIR=$repo
 done

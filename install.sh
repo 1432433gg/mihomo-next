@@ -7,7 +7,7 @@
 #   wget -N https://raw.githubusercontent.com/1432433gg/mihomo-next/main/install.sh && chmod +x install.sh && ./install.sh
 #
 
-SCRIPT_VERSION="1.2.3"
+SCRIPT_VERSION="1.3.0"
 
 # ─── 路径 ───
 STATE_DIR=/etc/mihomo-next
@@ -16,6 +16,9 @@ state_paths() {
   COMPOSE_FILE=$STATE_DIR/reader/docker-compose.yaml
   READER_ENV=$STATE_DIR/reader/reader.env
   WEBVIEW_DIR=$STATE_DIR/webview
+  REMOTE_FILE=$STATE_DIR/reader/webview.env
+  BIND_FILE=$WEBVIEW_DIR/webview.env
+  WEB_COMPOSE=$WEBVIEW_DIR/docker-compose.yaml
   TOKEN_FILE=$WEBVIEW_DIR/verification.env
   PROFILE_FILE=$WEBVIEW_DIR/webview-seccomp.json
   VERSION_FILE=$WEBVIEW_DIR/version
@@ -407,7 +410,7 @@ time_sync_state() {
 
 # Read only known keys as data. Never execute a saved configuration.
 STATE_KEYS=(PROXY DOMAIN VLESS_PORT UUID PRIVATE_KEY PUBLIC_KEY SS_PORT SS_PASSWORD READER_PUBLIC_PORT READER_VERSION
-  SS_CIPHER SS_UDP VLESS_FLOW VLESS_SNI SHORT_ID)
+  SS_CIPHER SS_UDP VLESS_FLOW VLESS_SNI SHORT_ID WEBVIEW_TAG)
 load_info() {
   local key value line
   local -A seen=()
@@ -417,6 +420,7 @@ load_info() {
     DEPLOYMENT=旧版本安装，请重装系统
     return 0
   fi
+  safe_workspace || return 1
   DEPLOYMENT=未安装
   [[ -e $INFO_FILE ]] || return 0
   [[ -f $INFO_FILE && ! -L $INFO_FILE ]] || return 1
@@ -429,6 +433,13 @@ load_info() {
     seen[$key]=1
     printf -v "$key" '%s' "$value"
   done <"$INFO_FILE"
+  if has_webview; then
+    [[ $WEBVIEW_TAG =~ ^2\.[0-9]+\.[0-9]+-(lite|full)$ && -f $VERSION_FILE &&
+      $(<"$VERSION_FILE") == "$WEBVIEW_TAG" && -s $WEB_COMPOSE ]] || return 1
+  elif [[ -e $VERSION_FILE ]] || { [[ -f $COMPOSE_FILE ]] && grep -Eq '^  webview:' "$COMPOSE_FILE"; }; then
+    print_error "不支持旧版 WebView 部署，已保留原配置"
+    return 1
+  fi
   case $PROXY in
     vless)
       [[ -n $UUID && -n $PRIVATE_KEY && -n $PUBLIC_KEY && $VLESS_PORT == "$READER_PUBLIC_PORT" && -n $VLESS_PORT ]] || return 1
@@ -437,12 +448,16 @@ load_info() {
       [[ -n $SS_PASSWORD && -n $SS_PORT ]] || return 1
       DEPLOYMENT='Shadowsocks 2022'
       if has_reader; then DEPLOYMENT+=' + Reader'; fi ;;
-    '') has_reader || return 1; DEPLOYMENT=Reader ;;
+    '')
+      if has_reader; then DEPLOYMENT=Reader
+      elif has_webview; then DEPLOYMENT=""
+      else return 1; fi ;;
     *) return 1 ;;
   esac
   if has_reader; then
     [[ $DOMAIN =~ ^([a-z0-9-]+\.)+[a-z]{2,}$ ]] && valid_image_tag "$READER_VERSION" || return 1
   fi
+  if has_webview; then DEPLOYMENT="${DEPLOYMENT:+$DEPLOYMENT + }WebView $(edition_name "$WEBVIEW_TAG")"; fi
 }
 
 has_reader() { [[ -n $READER_PUBLIC_PORT ]]; }
@@ -483,8 +498,8 @@ show_info() {
     echo -e "UUID：${Blue}${UUID}${Font}"
     echo -e "流控：${Blue}${VLESS_FLOW:-（空）}${Font}"
     echo -e "SNI：${Blue}${VLESS_SNI:-$DOMAIN}${Font}"
-    echo -e "公钥（public-key）：${Blue}${PUBLIC_KEY}${Font}"
-    echo -e "short-id：${Blue}${SHORT_ID:-（空）}${Font}"
+    echo -e "公钥：${Blue}${PUBLIC_KEY}${Font}"
+    echo -e "Short ID：${Blue}${SHORT_ID:-（空）}${Font}"
   fi
   if has_reader; then
     [[ $READER_PUBLIC_PORT == 443 ]] || suffix=":$READER_PUBLIC_PORT"
@@ -907,9 +922,6 @@ wait_for_cert() {
 }
 
 # ─── Reader（Docker） ───
-compose() {
-  compose_file "$COMPOSE_FILE" "$@"
-}
 
 compose_file() {
   local file=$1
@@ -922,18 +934,6 @@ compose_file() {
   fi
 }
 
-webview_container() {
-  local rows id
-  [[ -f $COMPOSE_FILE ]] || return 1
-  rows=$(docker ps -a \
-    --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" \
-    --filter 'label=com.docker.compose.service=webview' \
-    --format '{{.ID}} {{.Label "com.docker.compose.oneoff"}}' 2>/dev/null) || return 2
-  id=$(awk 'NF && tolower($2) != "true" { print $1 }' <<<"$rows")
-  [[ -n $id ]] || return 1
-  [[ $id != *$'\n'* ]] || return 2
-  echo "$id"
-}
 
 valid_image_tag() {
   [[ $1 =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]
@@ -1011,19 +1011,220 @@ reader_owned() {
   [[ $(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' reader-next 2>/dev/null) == "$COMPOSE_PROJECT" ]]
 }
 
-reader_service_ready() {
-  local name=$1 image=$2 expected_id=$3 status id
-  id=$(compose ps -q "$name") || return 1
-  [[ -n $id ]] || return 1
-  if [[ $(docker inspect -f '{{.Config.Image}} {{.Image}}' "$id" 2>/dev/null) != "$image $expected_id" ]]; then
+# Independent projects share DNS, never a lifecycle or a data volume.
+RENDER_NET=mihomo-next-render
+LOCAL_URL=http://webview:8050
+has_webview() { [[ -n ${WEBVIEW_TAG:-} ]]; }
+edition_name() { local edition=${1##*-}; echo "${edition^}"; }
+
+# Parse as data. Only accept literal values with identical meaning to both
+# Compose generations. Never pass credentials in argv or print parser errors.
+pair_data() {
+  python3 -IB - "$1" "$2" 2>/dev/null <<'PY'
+import ipaddress, re, sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+def require(ok):
+    if not ok:
+        sys.exit(1)
+
+kind, path = sys.argv[1:]
+data = Path(path).read_bytes()
+require(len(data) <= 65536 and b'\0' not in data)
+values = {}
+for line in data.decode().split('\n'):
+    line = line.rstrip('\r')
+    if not line.strip() or line.lstrip().startswith('#'):
+        continue
+    if kind == 'reader':
+        require(not re.search(r'REMOTE_WEBVIEW_URL|WEBVIEW_INTERACTIVE_TOKEN', line))
+        continue
+    name, value = line.split('=', 1)
+    require(name not in values)
+    values[name] = value
+if kind == 'reader':
+    sys.exit(0)
+if kind == 'listener':
+    bind = values.pop('WEBVIEW_BIND')
+    addr = ipaddress.ip_address(bind)
+    require(str(addr) == bind and not addr.is_unspecified and not addr.is_multicast)
+    port = values.pop('WEBVIEW_PORT')
+    require(not values and re.fullmatch('[1-9][0-9]{0,4}', port) and int(port) <= 65535)
+    print(bind, port)
+else:
+    key = values.pop('WEBVIEW_INTERACTIVE_TOKEN')
+    url = values.pop('REMOTE_WEBVIEW_URL') if kind == 'remote' else ''
+    require(not values)
+    if kind == 'remote' and not url and not key:
+        sys.exit(0)
+    require(re.fullmatch(r'[A-Za-z0-9._~+/=-]{32,4096}', key))
+    if kind == 'remote':
+        require(re.fullmatch(r'https?://[A-Za-z0-9._:\[\]-]+(?:/[A-Za-z0-9._~/-]*)?', url))
+        u = urlsplit(url)
+        require(u.hostname and u.hostname.lower().rstrip('.') not in ('webview','webview-next'))
+        require(not u.netloc.endswith(':') and u.port != 0)
+        if ':' in u.hostname or re.fullmatch('[0-9.]+', u.hostname):
+            ipaddress.ip_address(u.hostname)
+        else:
+            require(all(re.fullmatch('[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?', s)
+                        for s in u.hostname.rstrip('.').split('.')))
+        require(not any(part in ('.','..') for part in u.path.split('/')))
+        print(url, key)
+    else:
+        print(key)
+PY
+}
+
+safe_workspace() {
+  local file
+  for file in "$STATE_DIR" "$STATE_DIR/reader" "$WEBVIEW_DIR"; do
+    [[ ! -L $file && ( ! -e $file || ( -d $file && -O $file ) ) ]] || return 1
+  done
+  for file in "$INFO_FILE" "$COMPOSE_FILE" "$READER_ENV" "$REMOTE_FILE" "$WEB_COMPOSE" \
+      "$BIND_FILE" "$TOKEN_FILE" "$PROFILE_FILE" "$VERSION_FILE" \
+      "$STATE_DIR"/reader/{.reader.env,.remote.env} "$WEBVIEW_DIR"/{.listener.env,.token.env}; do
+    [[ ! -L $file && ( ! -e $file || ( -f $file && -O $file ) ) ]] || return 1
+    if [[ -f $file ]]; then [[ $(stat -c %h "$file") == 1 ]] || return 1; fi
+  done
+}
+
+# All fields are derived from private, last-applied files, never the editable inputs.
+read_pair() {
+  local dir=$1 pair
+  remote_url="" remote_key="" local_key="" bind="" listen_port=""
+  if [[ -f $dir/reader/.remote.env ]]; then
+    pair=$(pair_data remote "$dir/reader/.remote.env") || return 1
+    read -r remote_url remote_key <<<"$pair"
+  elif [[ -f $dir/reader/.reader.env ]]; then
     return 1
   fi
-  local attempt
+  if has_webview; then
+    local_key=$(pair_data token "$dir/webview/.token.env") || return 1
+    pair=$(pair_data listener "$dir/webview/.listener.env") || return 1
+    read -r bind listen_port <<<"$pair"
+  fi
+  endpoint=$remote_url effective_key=$remote_key
+  if has_reader && has_webview && [[ -z $remote_url ]]; then
+    endpoint=$LOCAL_URL effective_key=$local_key
+  fi
+}
+
+# curl reads the header from stdin. Reader's runtime includes curl. A stopped
+# Reader can be paired using its image on the same network, without starting it.
+probe_request() {
+  local url=$1 key=$2 mode=$3 ref
+  local -a client=(docker exec -i reader-next curl)
+  if [[ $(docker inspect -f '{{.State.Running}}' reader-next 2>/dev/null) != true ]]; then
+    [[ $mode == apply ]] || return 1
+    ref=$(docker inspect -f '{{.Image}}' reader-next) || return 1
+    client=(docker run --rm -i --network "$RENDER_NET" --entrypoint curl "$ref")
+  fi
+  printf 'x-webview-interactive-token: %s\n' "$key" |
+    "${client[@]}" -q -s --noproxy '*' --max-time 5 --max-filesize 65536 -X POST \
+      -H @- -w '\n%{http_code}' "${url%/render.html}/capabilities" 2>/dev/null
+}
+
+probe_pair() {
+  local url=$1
+  while [[ $url == */ ]]; do url=${url%/}; done
+  probe_request "$url" "$2" "${3:-view}" | python3 -IB -c '
+import json, sys
+raw = sys.stdin.buffer.read(65542)
+body, code = raw.rsplit(b"\n", 1)
+d = json.loads(body)
+if (code != b"200" or type(d.get("version")) is not int or d["version"] != 2
+    or type(d.get("timeout_ms")) is not int or not 1 <= d["timeout_ms"] <= 120000
+    or d.get("edition") not in ("lite", "full")):
+    sys.exit(1)
+print(d["edition"])
+' 2>/dev/null
+}
+
+compose_service() {
+  local service=$1 COMPOSE_PROJECT=$1-next
+  shift
+  compose_file "$STATE_DIR/$service/docker-compose.yaml" "$@" "$service" >/dev/null 2>&1
+}
+
+render_service() {
+  local dir=$1 service=$2 pairing="" publish="" restart=unless-stopped host=$bind
+  local file=$1/$2/docker-compose.yaml COMPOSE_PROJECT=$2-next
+  if [[ $service == reader ]]; then
+    if [[ -n $remote_url ]]; then
+      pairing='      - .remote.env'
+    elif has_webview; then
+      pairing="      - ../webview/.token.env
+    environment:
+      REMOTE_WEBVIEW_URL: $LOCAL_URL"
+    fi
+    render_template reader/docker-compose.yaml "$file" READER_PORT="$READER_PORT" \
+      READER_VERSION="$READER_VERSION" PAIRING="$pairing" || return 1
+  else
+    if ! has_reader; then
+      if [[ $host == *:* ]]; then host="[$host]"; fi
+      publish="    ports:
+      - \"${host}:${listen_port}:8050\""
+    elif [[ -n $remote_url ]]; then
+      restart='"no"'
+    fi
+    render_template webview/docker-compose.yaml "$file" WEBVIEW_VERSION="$WEBVIEW_TAG" \
+      PUBLISH="$publish" RESTART="$restart" || return 1
+  fi
+  if ! docker compose version >/dev/null 2>&1; then
+    sed -i '1i version: "2.4"' "$file" || return 1
+  fi
+  compose_file "$file" config -q >/dev/null 2>&1
+}
+
+ensure_render_network() {
+  local label='io.mihomo-next.render' owner
+  if owner=$(docker network inspect -f '{{index .Labels "io.mihomo-next.render"}}' "$RENDER_NET" 2>/dev/null); then
+    [[ $owner == 1 ]]
+  else
+    docker network create --label "$label=1" "$RENDER_NET" >/dev/null
+  fi
+}
+
+# Check both fixed names and the complete project before invoking Compose.
+owned_service() {
+  local service=$1 rows name=$1-next
+  rows=$(docker ps -a --filter "label=com.docker.compose.project=$name" \
+    --format '{{.Names}} {{.Label "com.docker.compose.service"}}') || return 1
+  if [[ $2 == 0 ]]; then
+    [[ -z $rows ]] && ! docker inspect "$name" >/dev/null 2>&1
+  else
+    [[ $rows == "$name $service" && -s $STATE_DIR/$service/docker-compose.yaml ]]
+  fi
+}
+
+inspect_image() {
+  local service=$1 id=$2 tag=$3 version title edition
+  title=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.title"}}' "$id") || return 1
+  version=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$id") || return 1
+  version=${version#v}
+  [[ $title == "$service-next" && $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  if [[ $service == webview ]]; then
+    edition=$(docker image inspect -f '{{index .Config.Labels "io.webview-next.edition"}}' "$id") || return 1
+    [[ $tag == "$version-$edition" && $tag =~ ^2\.[0-9]+\.[0-9]+-(lite|full)$ ]]
+  else
+    [[ $tag == latest || $tag == "$version" ]] || return 1
+    if [[ -n $endpoint ]] && version_gt 1.3.0 "$version"; then
+      print_error "请先更新 Reader 至 1.3.0 或以上版本"
+      return 1
+    fi
+  fi
+}
+
+service_matches() {
+  local service=$1 expected=$2 running=$3 attempt status
+  [[ $(docker inspect -f '{{.Config.Image}} {{.Image}} {{.State.Running}}' "$service-next" 2>/dev/null) == "$expected $running" ]] || return 1
+  [[ $running == true ]] || return 0
   for ((attempt=0; attempt<45; attempt++)); do
-    status=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id" 2>/dev/null)
-    case "$status" in
+    status=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$service-next") || return 1
+    case $status in
       healthy) return 0 ;;
-      running) [[ $name != webview ]] && return 0; return 1 ;;
+      running) [[ $service == reader ]]; return ;;
       starting|created|restarting) sleep 2 ;;
       *) return 1 ;;
     esac
@@ -1031,165 +1232,272 @@ reader_service_ready() {
   return 1
 }
 
-restore_compose_service() {
-  local service=$1 ref=$2 image_id=$3 running=$4 container
-  docker image tag "$image_id" "$ref" || return 1
-  if [[ $running == true ]]; then
-    compose up -d --no-deps "$service" && reader_service_ready "$service" "$ref" "$image_id"
-  else
-    compose up --no-start --no-deps "$service" && compose stop "$service" || return 1
-    if [[ $service == reader ]]; then
-      container=reader-next
-    else
-      container=$(webview_container) || return 1
+replace_service() {
+  local service=$1 expected=$2 running=$3
+  local -a args=(up -d --no-deps --force-recreate)
+  if [[ $running == false ]]; then args=(up --no-start --no-deps --force-recreate); fi
+  # Compose v1 cannot recreate containers with newer Engine image metadata.
+  if ! docker compose version >/dev/null 2>&1 && docker inspect "$service-next" >/dev/null 2>&1; then
+    compose_service "$service" rm -f -s || return 1
+  fi
+  compose_service "$service" "${args[@]}" && service_matches "$service" "$expected" "$running"
+}
+
+
+# A transaction runs in a subshell under menu's lock. Keep rollback data until
+# ingress, health, pairing and the final deployment record all succeed.
+restore_projects() {
+  local service path failed=0
+  for service in webview reader; do
+    if [[ ${touched[$service]:-} && -z ${old_id[$service]:-} ]]; then
+      compose_service "$service" rm -f -s || failed=1
     fi
-    [[ $(docker inspect -f '{{.Config.Image}} {{.Image}} {{.State.Running}}' "$container") == "$ref $image_id false" ]]
-  fi
+  done
+  for path in "${written[@]}"; do
+    if [[ -f $backup/$path ]]; then
+      cp -p "$backup/$path" "$work/prior" && mv -fT "$work/prior" "$STATE_DIR/$path" || failed=1
+    else
+      rm -f "$STATE_DIR/$path" || failed=1
+    fi
+  done
+  for service in webview reader; do
+    [[ -n ${old_id[$service]:-} ]] || continue
+    if [[ ${touched[$service]:-} || $service == "$pulled" ]]; then
+      docker image tag "${old_id[$service]}" "${old_ref[$service]}" >/dev/null || failed=1
+    fi
+    if [[ ${touched[$service]:-} ]]; then
+      replace_service "$service" "${old_ref[$service]} ${old_id[$service]}" "${old_run[$service]}" || failed=1
+    fi
+  done
+  return "$failed"
 }
 
-ensure_webview_workspace_token() (
-  local file=$TOKEN_FILE token temporary
-  if [[ -e $file || -L $file ]]; then
-    [[ -f $file && ! -L $file ]] || return 1
-    LC_ALL=C grep -Eq '^WEBVIEW_INTERACTIVE_TOKEN=[0-9a-f]{64}$' "$file" &&
-      [[ $(wc -c <"$file") == 91 ]] && chmod 600 "$file" || return 1
-    echo existing
-    return
-  fi
-  token=$(openssl rand -hex 32) || return 1
-  [[ $token =~ ^[0-9a-f]{64}$ ]] || return 1
-  temporary=$(mktemp "$STATE_DIR/.webview-token.XXXXXX") || return 1
-  trap 'rm -f -- "$temporary"' EXIT
-  printf 'WEBVIEW_INTERACTIVE_TOKEN=%s\n' "$token" >"$temporary" &&
-    mv -fT "$temporary" "$file" || return 1
-  echo created
-)
-
-
-render_compose() {
-  local next=$1 reader=$2 webview=${3:-}
-  valid_image_tag "$reader" || return 1
-  if [[ -n $webview ]]; then
-    valid_image_tag "$webview" || return 1
-    render_template webview/docker-compose.webview.yaml "$next" READER_VERSION="$reader" \
-      WEBVIEW_VERSION="$webview" READER_PORT="$READER_PORT" || return 1
-  else
-    render_template reader/docker-compose.yaml "$next" READER_VERSION="$reader" \
-      READER_PORT="$READER_PORT" || return 1
-  fi
-  if ! docker compose version >/dev/null 2>&1; then
-    sed -i '1i version: "2.3"' "$next" || return 1
-  fi
-  compose_file "$next" config -q || { print_error "Docker Compose 配置校验失败"; return 1; }
-}
-
-deploy_reader() (
-  local target=$1 completion=${2:-} reader_ref image_id next previous=""
-  local old_ref="" old_id="" old_running details had_reader=0 out failure=""
-  local explicit=${3:-0} env_digest stamp=$STATE_DIR/reader/.applied-env
-  local -a force=()
-  if [[ $explicit == 1 ]]; then force+=(--force-recreate); fi
-  valid_image_tag "$target" || { print_error "Reader 版本无效：$target"; return 1; }
-  reader_ref="$READER_IMAGE:$target"
-  mkdir -p "$STATE_DIR/reader" || return 1
-  if docker inspect reader-next >/dev/null 2>&1; then
-    if ! reader_owned || [[ ! -f $COMPOSE_FILE ]]; then
-      print_error "已有同名 Reader 容器，且无法使用本脚本的配置恢复。请检查后再试。"
+finish_projects() {
+  if (( ! committed )); then
+    if ! restore_projects; then
+      print_error "自动恢复未完成，请检查 Docker 和备份目录 $work"
       return 1
     fi
-    had_reader=1
-    details=$(docker inspect -f '{{.Config.Image}} {{.Image}} {{.State.Running}}' reader-next) || return 1
-    read -r old_ref old_id old_running <<<"$details"
-    [[ $old_ref == "$READER_IMAGE:"* && -n $old_id ]] || return 1
+    print_error "操作失败，已恢复原部署"
   fi
+  rm -rf -- "$work"
+}
 
-  next=$(mktemp "$STATE_DIR/reader/.compose.XXXXXX") || return 1
-  trap 'rm -f "$next" ${previous:+"$previous"}' EXIT
-  if [[ ! -f $READER_ENV ]]; then
-    render_template reader/reader.env "$READER_ENV" || return 1
+# Snapshot only managed files. User inputs are installed once and never
+# replaced by an update, a sync or a rollback of another page.
+stage_file() {
+  local path=$1
+  if [[ -f $STATE_DIR/$path ]]; then
+    cp -p "$STATE_DIR/$path" "$backup/$path" && cp "$backup/$path" "$next/$path" || return 1
   fi
-  local webview=""
-  if [[ -f $VERSION_FILE ]]; then
-    webview=$(<"$VERSION_FILE")
-    [[ -n $webview && -s $PROFILE_FILE && -s $TOKEN_FILE ]] &&
-      ensure_webview_workspace_token >/dev/null || return 1
-  fi
-  render_compose "$next" "$target" "$webview" || return 1
+}
 
-  if [[ -f $COMPOSE_FILE ]]; then
-    previous=$(mktemp "$STATE_DIR/.reader-previous.XXXXXX") || return 1
-    cp -p "$COMPOSE_FILE" "$previous" && chmod --reference="$COMPOSE_FILE" "$next" || return 1
+apply_file() {
+  local path=$1
+  if [[ -f $backup/$path ]]; then
+    cmp -s "$backup/$path" "$STATE_DIR/$path" || return 1
+    if cmp -s "$backup/$path" "$next/$path"; then return 0; fi
+  else
+    [[ ! -e $STATE_DIR/$path && ! -L $STATE_DIR/$path ]] || return 1
   fi
-  env_digest=$(sha256sum "$READER_ENV") || return 1
-  print_info "下载 Reader 镜像 $reader_ref"
-  if ! docker pull "$reader_ref" ||
-     ! image_id=$(docker image inspect -f '{{.Id}}' "$reader_ref") || [[ -z $image_id ]]; then
-    if [[ $reader_ref == "$old_ref" ]]; then
-      docker image tag "$old_id" "$old_ref" || print_error "Reader 镜像标签恢复失败"
-    fi
-    print_error "Reader 镜像拉取或检查失败：$reader_ref"
-    return 1
-  fi
-  if [[ $completion == save-info && $explicit == 0 && $image_id == "$old_id" ]]; then
-    # Avoid changing a pinned reference just because latest is an alias.
-    if [[ $reader_ref != "$old_ref" ]]; then
-      reader_ref=$old_ref READER_VERSION=${old_ref##*:}
-      render_compose "$next" "$READER_VERSION" "$webview" || return 1
-    fi
-    if [[ -f $stamp && $(<"$stamp") == "$image_id $env_digest" ]] &&
-       cmp -s "$next" "$COMPOSE_FILE" && reader_service_ready reader "$reader_ref" "$image_id"; then
-      print_ok "Reader 镜像和设置没有变化"
-      return 0
-    fi
-  fi
-  if ! mv -fT "$next" "$COMPOSE_FILE"; then
-    if [[ $reader_ref == "$old_ref" ]]; then
-      docker image tag "$old_id" "$old_ref" || print_error "Reader 镜像标签恢复失败"
-    fi
-    print_error "无法替换 Compose 配置"
-    return 1
-  fi
+  mv -fT "$next/$path" "$STATE_DIR/$path" || return 1
+  written+=("$path")
+}
 
-  if ! out=$(compose up -d --no-deps "${force[@]}" reader 2>&1); then
-    printf '%s\n' "$out" | tail -n 8 >&2
-    failure="Docker Compose 启动失败"
-  elif ! reader_service_ready reader "$reader_ref" "$image_id"; then
-    failure="Reader $target 未通过健康检查"
-  elif [[ $completion == save-info ]] && ! save_info; then
-    failure="安装目录的版本记录保存失败"
-  elif [[ $completion != save-info ]] && ! apply_ingress "$completion" install; then
-    failure="入口重新配置失败，正在恢复原 Reader 部署"
+apply_service() {
+  local service=$1 running=$2
+  touched[$service]=1
+  replace_service "$service" "${refs[$service]} ${ids[$service]}" "$running"
+}
+
+deploy_projects() (
+  umask 077
+  local action=$1 target=${2:-} completion=${3:-save-info} explicit=${4:-0}
+  local saved_tag=$WEBVIEW_TAG
+  local work next backup service path details desired image_id version pulled="" committed=0
+  local have_reader=0 have_web=0 change_reader=0 change_web=0 first_reader=0 first_web=0
+  local endpoint effective_key remote_url remote_key local_key bind listen_port old_remote old_port
+  local -A old_id=() old_run=() old_ref=() touched=() refs=() ids=()
+  local -a written=() files=()
+  safe_workspace || { print_error "部署目录或文件不安全"; return 1; }
+  if saved_reader; then have_reader=1; fi
+  if has_webview; then have_web=1; fi
+  read_pair "$STATE_DIR" || { print_error "已保存的 WebView 配置无效"; return 1; }
+  old_remote=$remote_url old_port=$listen_port
+  case $action in
+    reader)
+      [[ $target == latest || $target =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+      READER_VERSION=$target change_reader=1
+      if (( ! have_reader )); then first_reader=1 change_web=$have_web; fi ;;
+    webview)
+      [[ $target =~ ^2\.[0-9]+\.[0-9]+-(lite|full)$ ]] || return 1
+      WEBVIEW_TAG=$target change_web=1
+      if (( ! have_web )); then
+        first_web=1
+        if [[ -z $remote_url ]] && has_reader; then change_reader=1; fi
+      fi ;;
+    remote)
+      has_reader || return 1
+      change_reader=1 ;;
+    local)
+      has_webview || return 1
+      change_web=1 ;;
+    *) return 1 ;;
+  esac
+
+  if has_reader; then
+    owned_service reader "$have_reader" || { print_error "Reader 项目归属不明确"; return 1; }
+    if (( first_reader )) && [[ -e $COMPOSE_FILE || -e $READER_ENV || -e $REMOTE_FILE ||
+        -e $STATE_DIR/reader/.remote.env || -e $STATE_DIR/reader/.reader.env ]]; then return 1; fi
+    files+=(reader/docker-compose.yaml reader/.reader.env reader/.remote.env)
   fi
-  if [[ -n $failure ]]; then
-    print_error "$failure"
-    if [[ $had_reader == 0 ]] && ! compose rm -f -s reader; then
-      print_error "请检查失败部署的容器，数据卷已保留"
-    fi
-    if [[ -n $previous ]]; then
-      if ! mv -fT "$previous" "$COMPOSE_FILE"; then
-        print_error "无法恢复 Compose 文件，原配置保存在 $previous"
-        previous=""
-        return 1
-      fi
+  if has_webview; then
+    owned_service webview "$have_web" || { print_error "WebView 项目归属不明确"; return 1; }
+    if (( first_web )) && [[ -e $WEB_COMPOSE || -e $TOKEN_FILE || -e $BIND_FILE || -e $PROFILE_FILE ||
+        -e $VERSION_FILE || -e $WEBVIEW_DIR/.token.env || -e $WEBVIEW_DIR/.listener.env ]]; then return 1; fi
+    docker info --format '{{json .SecurityOptions}}' | grep -q 'name=seccomp' || return 1
+    files+=(webview/docker-compose.yaml webview/.listener.env webview/.token.env webview/webview-seccomp.json)
+  fi
+  for service in reader webview; do
+    if [[ $service == reader ]]; then (( have_reader )) || continue
+    else (( have_web )) || continue; fi
+    details=$(docker inspect -f '{{.Config.Image}} {{.Image}} {{.State.Running}}' "$service-next") || return 1
+    read -r old_ref[$service] old_id[$service] old_run[$service] <<<"$details"
+    [[ -n ${old_id[$service]} && ${old_run[$service]} =~ ^(true|false)$ ]] || return 1
+    refs[$service]=${old_ref[$service]} ids[$service]=${old_id[$service]}
+    if [[ $service == reader ]]; then
+      [[ ${refs[reader]} == "$READER_IMAGE:"* ]] &&
+        grep -Fxq "READER_VERSION=${refs[reader]##*:}" "$INFO_FILE" || return 1
     else
-      rm -f "$COMPOSE_FILE"
+      [[ ${refs[webview]} == "$WEBVIEW_IMAGE:$saved_tag" ]] || return 1
     fi
-    if [[ $had_reader == 1 ]]; then
-      if restore_compose_service reader "$old_ref" "$old_id" "$old_running"; then
-        print_ok "已恢复原 Reader 部署和数据卷"
-      else
-        print_error "原配置和数据卷已保留，自动恢复未通过。请检查 Docker 日志后重试。"
+  done
+
+  work=$(mktemp -d "$STATE_DIR/.projects.XXXXXX") || return 1
+  next=$work/next backup=$work/prior-files
+  trap finish_projects EXIT
+  mkdir -p "$next"/{webview,reader} "$backup"/{webview,reader} || return 1
+  for path in "${files[@]}"; do stage_file "$path" || return 1; done
+  if has_reader; then
+    if (( first_reader )); then
+      render_template reader/reader.env "$next/reader/reader.env" || return 1
+      files+=(reader/reader.env)
+    fi
+    if [[ $action == reader || ! -f $next/reader/.reader.env ]]; then
+      if (( first_reader )); then cp "$next/reader/reader.env" "$next/reader/.reader.env" || return 1
+      else cp "$READER_ENV" "$next/reader/.reader.env" || return 1; fi
+    fi
+    pair_data reader "$next/reader/.reader.env" || return 1
+    if [[ ! -f $next/reader/.remote.env ]]; then
+      [[ ! -e $REMOTE_FILE ]] || return 1
+      render_template reader/webview.env "$next/reader/webview.env" &&
+        cp "$next/reader/webview.env" "$next/reader/.remote.env" || return 1
+      files+=(reader/webview.env)
+    fi
+    if [[ $action == remote ]]; then
+      cp "$REMOTE_FILE" "$next/reader/.remote.env" || return 1
+    fi
+  fi
+  if (( first_web )); then
+    render_template webview/webview.env "$next/webview/webview.env" &&
+      cp "$next/webview/webview.env" "$next/webview/.listener.env" || return 1
+    local_key=$(openssl rand -hex 32) && [[ $local_key =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf 'WEBVIEW_INTERACTIVE_TOKEN=%s\n' "$local_key" >"$next/webview/verification.env" &&
+      cp "$next/webview/verification.env" "$next/webview/.token.env" || return 1
+    files+=(webview/verification.env webview/webview.env)
+  fi
+  if [[ $action == webview ]]; then
+    template_file webview/webview-seccomp.json &&
+      cp "$TEMPLATE_FILE" "$next/webview/webview-seccomp.json" || return 1
+    stage_file webview/version && printf '%s\n' "$target" >"$next/webview/version" || return 1
+  elif [[ $action == local ]]; then
+    cp "$TOKEN_FILE" "$next/webview/.token.env" &&
+      cp "$BIND_FILE" "$next/webview/.listener.env" || return 1
+  fi
+  read_pair "$next" || { print_error "WebView 配置无效"; return 1; }
+  if [[ $action == local ]] && has_reader; then
+    if cmp -s "$next/webview/.token.env" "$WEBVIEW_DIR/.token.env"; then change_web=0
+    elif [[ -z $remote_url ]]; then change_reader=1; fi
+  fi
+  if [[ $action == remote && -n $old_remote && -z $remote_url ]] && has_webview; then change_web=1; fi
+  if has_webview && ! has_reader; then
+    [[ $listen_port != "$SS_PORT" ]] || return 1
+    if [[ $listen_port != "$old_port" ]] && port_in_use "$listen_port"; then
+      print_error "端口 $listen_port 已被占用"
+      return 1
+    fi
+  fi
+  if (( change_web )); then render_service "$next" webview || return 1; fi
+  if (( change_reader )); then render_service "$next" reader || return 1; fi
+  if [[ ${ids[reader]:-} && $action != reader ]]; then
+    inspect_image reader "${ids[reader]}" "$READER_VERSION" || return 1
+  fi
+  if [[ ${ids[webview]:-} && $action != webview ]]; then
+    inspect_image webview "${ids[webview]}" "$WEBVIEW_TAG" || return 1
+  fi
+  if [[ $action == webview || $action == reader ]]; then
+    if [[ $action == webview ]]; then desired=$WEBVIEW_IMAGE:$target
+    else desired=$READER_IMAGE:$target; fi
+    pulled=$action
+    docker pull "$desired" >/dev/null 2>&1 || { print_error "拉取镜像失败"; return 1; }
+    image_id=$(docker image inspect -f '{{.Id}}' "$desired") && [[ -n $image_id ]] &&
+      inspect_image "$action" "$image_id" "$target" || { print_error "镜像版本或类型不匹配"; return 1; }
+    refs[$action]=$desired ids[$action]=$image_id
+    if [[ $explicit == 0 && $completion == save-info && $image_id == "${old_id[$action]:-}" ]]; then
+      if [[ $action == reader ]]; then
+        READER_VERSION=${old_ref[reader]##*:} refs[reader]=${old_ref[reader]}
+        render_service "$next" reader || return 1
+      fi
+      if cmp -s "$next/$action/docker-compose.yaml" "$STATE_DIR/$action/docker-compose.yaml" &&
+         { [[ $action == webview ]] && cmp -s "$next/webview/webview-seccomp.json" "$PROFILE_FILE" ||
+           [[ $action == reader ]] && cmp -s "$next/reader/.reader.env" "$STATE_DIR/reader/.reader.env"; } &&
+         service_matches "$action" "${refs[$action]} $image_id" "${old_run[$action]}"; then
+        committed=1
+        return 0
       fi
     fi
-    return 1
   fi
-  # The digest is only a cache. With no trusted digest, let Compose
-  # reconcile effective settings without forcing a replacement.
-  if ! printf '%s\n' "$image_id $env_digest" >"$next" || ! mv -fT "$next" "$stamp"; then
-    rm -f "$stamp"
+
+  ensure_render_network || return 1
+  if [[ $action == remote && -n $remote_url ]]; then
+    probe_pair "$remote_url" "$remote_key" apply >/dev/null || return 1
   fi
-  print_ok "Reader $target 运行中"
+  for path in "${files[@]}"; do
+    mkdir -p "$STATE_DIR/${path%/*}" && chmod 700 "$STATE_DIR/${path%/*}" &&
+      apply_file "$path" || return 1
+  done
+  if (( change_web )); then
+    local web_run=${old_run[webview]:-true}
+    if [[ -n $remote_url ]]; then web_run=false
+    elif (( first_reader )) || [[ $action == remote ]]; then web_run=true; fi
+    apply_service webview "$web_run" || return 1
+  fi
+  if (( change_reader )); then
+    # The first Reader has no network namespace until Compose starts it.
+    if (( have_reader )) && [[ $endpoint == "$LOCAL_URL" ]]; then
+      [[ $(probe_pair "$endpoint" "$effective_key" apply) == "${WEBVIEW_TAG##*-}" ]] || return 1
+    fi
+    apply_service reader "${old_run[reader]:-true}" || return 1
+  fi
+  if [[ $endpoint == "$LOCAL_URL" && ${web_run:-true} == true ]] && (( change_reader || change_web )); then
+    [[ $(probe_pair "$endpoint" "$effective_key" apply) == "${WEBVIEW_TAG##*-}" ]] || return 1
+  elif [[ $action == remote && -n $remote_url ]]; then
+    probe_pair "$remote_url" "$remote_key" apply >/dev/null || return 1
+    if has_webview && [[ -z $old_remote ]]; then
+      # No local stop before Reader has authenticated against the new target.
+      render_service "$next" webview && apply_file webview/docker-compose.yaml || return 1
+      touched[webview]=1
+      compose_service webview stop && apply_service webview false || return 1
+    fi
+  fi
+  if [[ $action == webview ]]; then apply_file webview/version || return 1; fi
+  if [[ $completion == save-info ]]; then save_info || return 1
+  else apply_ingress "$completion" install || return 1; fi
+  committed=1
 )
+
+deploy_reader() { deploy_projects reader "$@"; }
+
 
 # Snapshot only the units this action owns. A second deployment must not
 # restart or replace the service belonging to the first deployment.
@@ -1372,7 +1680,7 @@ require_free_port() {
 install_deployment() {
   local requested=$1 reinstall=0 initial=0
   [[ -f $INFO_FILE ]] || initial=1
-  if [[ $requested == vless && $initial == 0 && $PROXY != vless ]] ||
+  if [[ $requested == vless && ( -n $PROXY || -n $READER_PUBLIC_PORT ) && $PROXY != vless ]] ||
      [[ $requested != vless && $PROXY == vless ]]; then
     print_error "VLESS Reality 不能与 Shadowsocks 2022 或独立 Reader 同时安装"
     return 1
@@ -1424,11 +1732,7 @@ install_deployment() {
   if [[ $requested == ss ]]; then
     apply_ingress ss install || return 1
   else
-    # SS alone needs no Docker. Reuse a ready engine on a combined host.
-    if ! docker info >/dev/null 2>&1 ||
-       { ! docker compose version >/dev/null 2>&1 && ! command -v docker-compose >/dev/null; }; then
-      install_docker || return 1
-    fi
+    ensure_engine || return 1
     deploy_reader "$READER_VERSION" "$requested" || return 1
     wait_for_cert || :
   fi
@@ -1505,6 +1809,7 @@ container_state() {
   state=$(docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null)
   case "$state" in
     running) echo -e "${Green}运行中${Font}" ;;
+    exited|created|dead) echo -e "${Red}已停止${Font}" ;;
     "") echo -e "${Yellow}未安装${Font}" ;;
     *) echo -e "${Red}${state}${Font}" ;;
   esac
@@ -1547,12 +1852,15 @@ congestion_state() {
 }
 
 show_status() {
-  local webview docker_version docker_type
+  local docker_version docker_type=""
+  echo "—————— 服务 ——————"
   if [[ -n $PROXY ]]; then
     echo -e "Mihomo：$(service_state mihomo) $(mihomo_current_version)"
   fi
   if has_reader; then
     echo -e "Caddy：$(service_state caddy) $(caddy_current_version)"
+  fi
+  if has_reader || has_webview; then
     docker_version=$(docker_current_version)
     if command -v docker >/dev/null 2>&1; then
       case "$(docker_package)" in
@@ -1562,11 +1870,12 @@ show_status() {
       esac
     fi
     echo -e "Docker：$(service_state docker) $docker_version${docker_type:+（$docker_type）}"
-    echo -e "Reader：$(container_state reader-next) $(reader_version)"
-    if webview=$(webview_container); then
-      echo -e "WebView：$(container_state "$webview") $(container_image_version "$webview")"
+    if has_reader; then echo -e "Reader：$(container_state reader-next) $(reader_version)"; fi
+    if has_webview; then
+      echo -e "WebView：$(container_state webview-next) ${WEBVIEW_TAG%-*}（$(edition_name "$WEBVIEW_TAG")）"
     fi
   fi
+  echo "—————— 系统 ——————"
   echo -e "时间同步：$(service_state chrony) $(time_sync_state)"
   echo -e "当前时间：$(now_time)"
   if has_reader; then
@@ -1620,173 +1929,123 @@ update_reader() {
   fi
 }
 
-update_webview() (
-  local webview lookup details old_ref="" old_id old_running old_version target ref image_id
-  local reader_ref reader_id reader_running label first=0 reader_attempted=0
-  local -a force=()
-  local out failure="" restored=1 snapshot next workspace_token="" profile_changed=0
-  if [[ ! -f $COMPOSE_FILE ]] || ! reader_owned; then
-    print_error "未找到本项目的 Reader，请先通过菜单 1 或 3 安装"
-    return 1
+ensure_engine() {
+  if ! docker info >/dev/null 2>&1 ||
+     { ! docker compose version >/dev/null 2>&1 && ! command -v docker-compose >/dev/null; }; then
+    install_docker || return 1
   fi
-  details=$(docker inspect -f '{{.Config.Image}} {{.Image}} {{.State.Running}}' reader-next) || return 1
-  read -r reader_ref reader_id reader_running <<<"$details"
-  [[ $reader_ref == "$READER_IMAGE:$READER_VERSION" && -n $reader_id ]] || return 1
-  label=$(docker image inspect -f '{{index .Config.Labels "io.reader-next.bundled-webview"}}' "$reader_id") || return 1
-  if [[ $label != 1 ]]; then
-    print_error "当前 Reader 镜像不支持 WebView，请先更新 Reader"
-    return 1
-  fi
-  if ! docker info --format '{{json .SecurityOptions}}' | grep -q 'name=seccomp'; then
-    print_error "当前 Docker 缺少 Chromium 所需的 seccomp 支持"
-    return 1
-  fi
-  if webview=$(webview_container); then
-    details=$(docker inspect -f '{{.Config.Image}} {{.Image}} {{.State.Running}}' "$webview") || return 1
-    read -r old_ref old_id old_running <<<"$details"
-    if [[ $old_ref != "$WEBVIEW_IMAGE:"* || -z $old_id ]]; then
-      print_error "WebView 容器与本脚本的镜像不匹配"
-      return 1
-    fi
-    old_version=$(container_image_version "$webview")
-  else
-    lookup=$?
-    if [[ $lookup != 1 ]]; then
-      print_error "无法唯一识别项目的 WebView 容器"
-      return 1
-    fi
-    first=1
-  fi
+}
 
+update_webview() (
+  local edition=$1 target explicit=1
   read -rp "请输入 WebView 版本号 [回车=最新版]：" target || return 1
-  target=${target//[[:space:]]/}
+  if [[ ! -e $INFO_FILE ]]; then
+    mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR" || return 1
+    install_deps && disable_firewall && configure_chrony || return 1
+  fi
   if [[ -z $target ]]; then
-    print_info "获取 WebView 最新版本"
-    target=$(github_latest_tag "$WEBVIEW_REPO") || {
-      print_error "无法访问 GitHub API，可以手动指定版本号"
-      return 1
-    }
-  elif [[ $first == 0 ]]; then
-    force+=(--force-recreate)
+    explicit=0
+    target=$(github_latest_tag "$WEBVIEW_REPO") || { print_error "获取 WebView 最新版本失败"; return 1; }
   fi
   target=${target#v}
-  valid_image_tag "$target" || { print_error "WebView 版本无效：$target"; return 1; }
-  ref="$WEBVIEW_IMAGE:$target"
-
-  mkdir -p "$WEBVIEW_DIR" || return 1
-  snapshot=$(mktemp -d "$STATE_DIR/.webview.XXXXXX") || return 1
-  next=$(mktemp "$STATE_DIR/reader/.compose.XXXXXX") || { rmdir "$snapshot"; return 1; }
-  restore_profile() {
-    if [[ $profile_changed == 1 ]]; then
-      if [[ -f $snapshot/profile ]]; then
-        mv -fT "$snapshot/profile" "$PROFILE_FILE" || return 1
-      else
-        rm -f "$PROFILE_FILE" || return 1
-      fi
-      profile_changed=0
-    fi
-  }
-  trap '
-    rm -f "$next"
-    if [[ -n $snapshot ]]; then
-      restore_profile && rm -rf "$snapshot"
-      if [[ $workspace_token == created ]]; then rm -f "$TOKEN_FILE"; fi
-    fi
-  ' EXIT
-  cp -p "$COMPOSE_FILE" "$snapshot/compose" || return 1
-  printf '%s\n' "$target" >"$snapshot/version" || return 1
-  if [[ ! -f $PROFILE_FILE ]]; then
-    template_file webview/webview-seccomp.json || return 1
-    cp "$TEMPLATE_FILE" "$snapshot/new-profile" &&
-      mv -fT "$snapshot/new-profile" "$PROFILE_FILE" || return 1
-    profile_changed=1
-  fi
-  workspace_token=$(ensure_webview_workspace_token) || {
-    print_error "无法生成或读取 WebView 工作区验证密钥"
-    return 1
-  }
-  render_compose "$next" "$READER_VERSION" "$target" || return 1
-  print_info "下载 WebView 镜像 $ref"
-  if ! docker pull "$ref" ||
-     ! image_id=$(docker image inspect -f '{{.Id}}' "$ref") || [[ -z $image_id ]]; then
-    if [[ $ref == "$old_ref" ]]; then
-      docker image tag "$old_id" "$old_ref" || print_error "WebView 镜像标签恢复失败"
-    fi
-    print_error "WebView 镜像拉取或检查失败：$ref"
-    return 1
-  fi
-  if [[ $first == 0 && ${#force[@]} == 0 && $image_id == "$old_id" &&
-        $profile_changed == 0 && $workspace_token == existing && -s $VERSION_FILE ]] &&
-     reader_service_ready webview "$old_ref" "$image_id"; then
-    print_ok "WebView 镜像没有变化"
-    return 0
-  fi
-  if ! mv -fT "$next" "$COMPOSE_FILE"; then
-    if [[ $ref == "$old_ref" ]]; then
-      docker image tag "$old_id" "$old_ref" || print_error "WebView 镜像标签恢复失败"
-    fi
-    print_error "无法替换 WebView Compose 配置"
-    return 1
-  fi
-  if ! out=$(compose up -d --no-deps "${force[@]}" webview 2>&1); then
-    printf '%s\n' "$out" | tail -n 8 >&2
-    failure="WebView 启动失败"
-  elif ! reader_service_ready webview "$ref" "$image_id"; then
-    failure="WebView $target 未通过健康检查"
-  elif [[ $first == 1 || ( ${workspace_token} == created && -n ${reader_id:-} ) ]]; then
-    # Reuse the actual installed Reader image even if its tag moved.
-    if [[ $(docker image inspect -f '{{.Id}}' "$reader_ref" 2>/dev/null) != "$reader_id" ]] &&
-       ! docker image tag "$reader_id" "$reader_ref"; then
-      failure="无法保留当前 Reader 镜像"
-    else
-      reader_attempted=1
-      if [[ $reader_running == false ]]; then
-        restore_compose_service reader "$reader_ref" "$reader_id" "$reader_running" ||
-          failure="Reader 验证配置无法同步"
-      elif ! compose up -d --no-deps reader || ! reader_service_ready reader "$reader_ref" "$reader_id"; then
-        failure="Reader 连接 WebView 后未能启动"
-      fi
-    fi
-  fi
-  if [[ -z $failure ]] && ! mv -fT "$snapshot/version" "$VERSION_FILE"; then
-    failure="保存 WebView 版本失败"
-  fi
-  if [[ -n $failure ]]; then
-    print_error "$failure"
-    if [[ $first == 1 ]] && ! compose rm -f -s webview; then
-      print_error "未能清理本次创建的 WebView 容器"
-      restored=0
-    fi
-    if ! mv -fT "$snapshot/compose" "$COMPOSE_FILE"; then
-      print_error "无法恢复 Compose 文件，原配置保存在 $snapshot/compose"
-      snapshot=""
-      workspace_token=""
-      return 1
-    fi
-    restore_profile || restored=0
-    if [[ $reader_attempted == 1 ]] && ! restore_compose_service reader "$reader_ref" "$reader_id" "$reader_running"; then
-      restored=0
-    fi
-    if [[ $first == 0 ]] && ! restore_compose_service webview "$old_ref" "$old_id" "$old_running"; then
-      restored=0
-    fi
-    if [[ $restored == 1 ]]; then
-      print_ok "已恢复原部署"
-    else
-      print_error "原 Compose 配置已恢复，容器自动恢复未通过"
-    fi
-    return 1
-  fi
-  profile_changed=0
-  workspace_token=""
-  if [[ $first == 1 ]]; then
-    print_ok "WebView $target 已安装"
-  else
-    print_ok "WebView 已从 $old_version 更新到 $target"
-  fi
+  [[ $target =~ ^2\.[0-9]+\.[0-9]+$ ]] || { print_error "WebView 版本无效"; return 1; }
+  ensure_engine && deploy_projects webview "$target-$edition" save-info "$explicit" || return 1
+  print_ok "WebView ${edition^} $target 安装完成"
 )
 
-# 匹配完整 APT 版本或简写的引擎版本，并保留 APT 的 epoch 和发行版后缀。
+pair_changed() {
+  if [[ $1 == remote ]]; then
+    [[ -e $REMOTE_FILE || -e $STATE_DIR/reader/.remote.env ]] &&
+      ! cmp -s "$REMOTE_FILE" "$STATE_DIR/reader/.remote.env"
+  else
+    ! cmp -s "$TOKEN_FILE" "$WEBVIEW_DIR/.token.env" ||
+      ! cmp -s "$BIND_FILE" "$WEBVIEW_DIR/.listener.env"
+  fi
+}
+
+pair_field() { printf '%s：%b%s%b\n' "$1" "$Blue" "$2" "$Font"; }
+
+pair_page() {
+  local page=$1 selection title edition status
+  local endpoint effective_key remote_url remote_key local_key bind listen_port
+  if [[ $page == remote ]]; then
+    has_reader || { print_error "请先安装 Reader"; return 1; }
+    title="对接 WebView"
+  else
+    has_webview || { print_error "请先安装 WebView"; return 1; }
+    title="查看 WebView"
+  fi
+  while :; do
+    safe_workspace && read_pair "$STATE_DIR" || { print_error "已保存的配置无效"; return 1; }
+    echo "—————— $title ——————"
+    if pair_changed "$page"; then
+      echo -e "${Yellow}[提示] 配置已变更，请同步。${Font}"
+      echo "以下为上次保存的信息"
+    fi
+    if [[ $page == remote ]]; then
+      if [[ -z $endpoint ]]; then
+        pair_field 状态 未对接
+      else
+        pair_field 地址 "$endpoint"
+        pair_field 密钥 "$effective_key"
+        if owned_service reader 1 && edition=$(probe_pair "$endpoint" "$effective_key"); then
+          pair_field 类型 "${edition^}"
+          echo -e "状态：${Green}连接正常${Font}"
+        else
+          pair_field 类型 未知
+          echo -e "状态：${Red}连接失败${Font}"
+        fi
+      fi
+    else
+      pair_field 版本 "${WEBVIEW_TAG%-*}"
+      pair_field 类型 "$(edition_name "$WEBVIEW_TAG")"
+      echo -e "状态：$(container_state webview-next)"
+      if ! has_reader; then
+        pair_field 监听地址 "$bind"
+        pair_field 端口 "$listen_port"
+      fi
+      pair_field 密钥 "$local_key"
+    fi
+    echo "—————— 操作 ——————"
+    echo -e "${Green}1.${Font}  同步最新信息"
+    echo -e "${Green}0.${Font}  返回主菜单"
+    read -rp "请输入数字：" selection || return 0
+    case $selection in
+      0) back=1; return 0 ;;
+      1)
+        if ! pair_changed "$page" || deploy_projects "$page"; then
+          echo -e "${Green}同步成功${Font}"
+        else
+          echo -e "${Red}同步失败${Font}"
+        fi ;;
+      *) print_error "请输入正确的数字" ;;
+    esac
+  done
+}
+
+webview_menu() {
+  local selection
+  echo "—————— 管理 WebView ——————"
+  echo -e "${Green}1.${Font}  安装 WebView Lite"
+  echo -e "${Green}2.${Font}  安装 WebView Full"
+  echo -e "${Green}3.${Font}  对接 WebView"
+  echo -e "${Green}4.${Font}  查看 WebView"
+  echo -e "${Green}0.${Font}  返回主菜单"
+  echo
+  while :; do
+    read -rp "请输入数字：" selection || return 0
+    case $selection in
+      0) back=1; return 0 ;;
+      1) update_webview lite; return ;;
+      2) update_webview full; return ;;
+      3) pair_page remote; return ;;
+      4) pair_page local; return ;;
+      *) print_error "请输入正确的数字" ;;
+    esac
+  done
+}
+
+
 docker_package_version() {
   local package=$1 requested=$2 source unused version upstream best=""
   source=$(apt-cache madison "$package") || return 1
@@ -1975,10 +2234,13 @@ update_kernel() {
     print_error "更新 Linux 内核仅支持 Debian"
     return 1
   fi
-  echo "1. 安装最新完整内核"
-  echo "2. 安装最新云内核"
-  read -rp "请选择 [1]：" choice
-  case "${choice:-1}" in
+  echo "—————— 更新 Linux 内核 ——————"
+  echo -e "${Green}1.${Font}  安装 Linux Generic"
+  echo -e "${Green}2.${Font}  安装 Linux Cloud"
+  echo -e "${Green}0.${Font}  返回主菜单"
+  read -rp "请输入数字：" choice || return 0
+  case "$choice" in
+    0) back=1; return 0 ;;
     1)
       flavor=$ARCH
       other_meta=linux-image-cloud-$ARCH
@@ -2437,26 +2699,25 @@ connection_menu() {
 
 # ─── 菜单 ───
 show_menu() {
-  local kernel='更新 Linux 内核'
-  [[ $OS_ID == debian ]] || kernel+='（仅 Debian）'
+
   echo -e "   Mihomo Next 一键安装脚本 ${Red}[${SCRIPT_VERSION}]${Font}"
   echo "   https://github.com/1432433gg/mihomo-next"
   echo
   deployment_line "   "
   echo
   echo "—————— 安装 ——————"
-  echo -e "${Green}1.${Font}  安装（Mihomo + VLESS Reality + Caddy + Reader）"
-  echo -e "${Green}2.${Font}  安装（Mihomo + Shadowsocks 2022）"
-  echo -e "${Green}3.${Font}  安装（Caddy + Reader）"
+  echo -e "${Green}1.${Font}  安装 Mihomo + VLESS Reality + Caddy + Reader"
+  echo -e "${Green}2.${Font}  安装 Mihomo + Shadowsocks 2022"
+  echo -e "${Green}3.${Font}  安装 Caddy + Reader"
   echo "—————— 管理 ——————"
   echo -e "${Green}4.${Font}  管理 Deployment"
   echo -e "${Green}5.${Font}  查看 Deployment"
   echo -e "${Green}6.${Font}  查看 Connection"
   echo "—————— 系统 ——————"
-  echo -e "${Green}7.${Font}  $kernel"
-  echo -e "${Green}8.${Font}  安装 BBR 加速"
+  echo -e "${Green}7.${Font}  更新 Linux 内核"
+  echo -e "${Green}8.${Font}  安装 BBR"
   echo "—————— 脚本 ——————"
-  echo -e "${Green}9.${Font}  升级脚本"
+  echo -e "${Green}9.${Font}  更新脚本"
   echo -e "${Green}0.${Font}  退出脚本"
   echo
 }
@@ -2471,8 +2732,8 @@ management_menu() {
   deployment_line
   echo "—————— 管理 Deployment ——————"
   if [[ $PROXY == vless ]]; then
-    add_action modify_credential '修改 UUID'
-    add_action vless "修改端口（当前 $VLESS_PORT，VLESS 和 Reader 共用）"
+    add_action modify_credential '修改 VLESS UUID'
+    add_action vless "修改 VLESS 端口（当前 $VLESS_PORT，与 Reader 共用）"
   elif [[ $PROXY == ss ]]; then
     add_action modify_credential '修改 SS 密码'
     add_action ss "修改 SS 端口（当前 $SS_PORT）"
@@ -2481,13 +2742,11 @@ management_menu() {
     if [[ $PROXY != vless ]]; then add_action reader "修改 Reader 端口（当前 $READER_PUBLIC_PORT）"; fi
     add_action reissue_cert '重新申请 SSL 证书'
   fi
-  if [[ -n $PROXY ]]; then add_action update_mihomo '更新 / 指定版本 Mihomo'; fi
-  if has_reader; then
-    add_action update_caddy '更新 / 指定版本 Caddy'
-    add_action update_docker '更新 / 指定版本 Docker'
-    add_action update_reader '更新 / 指定版本 Reader'
-    add_action update_webview '安装 / 更新 / 指定版本 WebView'
-  fi
+  if [[ -n $PROXY ]]; then add_action update_mihomo '更新 Mihomo'; fi
+  if has_reader; then add_action update_caddy '更新 Caddy'; fi
+  if has_reader || has_webview; then add_action update_docker '更新 Docker'; fi
+  if has_reader; then add_action update_reader '更新 Reader'; fi
+  add_action webview_menu '管理 WebView'
   echo -e "${Green}0.${Font}  返回主菜单"
   while :; do
     read -rp "请输入数字：" selection || return 0
@@ -2514,18 +2773,18 @@ menu() (
     show_menu
     read -rp "请输入数字：" choice || return 0
     if [[ $choice =~ ^[1-6]$ && -e $STATE_DIR/info.conf ]]; then
-      print_error "这是旧版本的安装，请重装系统后再使用 1.2.3"
+      print_error "这是旧版本的安装，请重装系统后再使用 1.3.0"
       return 1
     fi
     case $choice in
       0) return 0 ;;
       9) exec 9<&-; update_script; return $? ;;
-      4|5|6)
+      5|6)
         if [[ ! -f $INFO_FILE ]]; then
-          echo "请先通过菜单 1、2 或 3 完成安装"
+          echo "请先通过菜单 1、2、3 或 4 完成安装"
           return 0
         fi ;;
-      1|2|3|7|8) ;;
+      1|2|3|4|7|8) ;;
       *) print_error "请输入正确的数字"; continue ;;
     esac
     if [[ $choice == 5 ]]; then
@@ -2553,7 +2812,7 @@ menu() (
         management_menu || return 1
         if (( back )); then continue; fi
         return 0 ;;
-      7) update_kernel ;;
+      7) back=0; update_kernel || return 1; if (( back )); then continue; fi; return 0 ;;
       8) install_bbr ;;
     esac
     return $?

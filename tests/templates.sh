@@ -7,11 +7,11 @@ root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 for dir in docker systemd chrony apt; do [[ ! -e $repo/$dir ]]; done
 for path in mihomo/{vless-reality.yaml,shadowsocks-2022.yaml,mihomo.service} \
-  caddy/{caddy.json,caddy.service} reader/{reader.env,docker-compose.yaml} \
-  webview/{docker-compose.webview.yaml,webview-seccomp.json} system/{chrony-google.conf,apt-archive.list}; do
+  caddy/{caddy.json,caddy.service} reader/{reader.env,webview.env,docker-compose.yaml} \
+  webview/{docker-compose.yaml,webview.env,webview-seccomp.json} system/{chrony-google.conf,apt-archive.list}; do
   [[ -s $repo/$path ]] || { echo "Missing $path"; exit 1; }
 done
-for file in "$repo"/{reader,webview}/*.yaml; do
+for file in "$repo"/reader/*.yaml; do
   grep -Fxq '      - 127.0.0.1:{{READER_PORT}}:8080' "$file"
   if sed '/^      - 127\.0\.0\.1:{{READER_PORT}}:8080$/d' "$file" | grep -E '8443|8080|2022-blake3-aes-128-gcm'; then exit 1; fi
 done
@@ -27,7 +27,8 @@ state_paths
 mkdir -p "$STATE_DIR/reader" "$WEBVIEW_DIR"
 cp "$repo/reader/reader.env" "$READER_ENV"
 cp "$repo/webview/webview-seccomp.json" "$PROFILE_FILE"
-ensure_webview_workspace_token >/dev/null
+cp "$READER_ENV" "$STATE_DIR/reader/.reader.env"
+printf 'WEBVIEW_INTERACTIVE_TOKEN=%s\n' "$(openssl rand -hex 32)" >"$WEBVIEW_DIR/.token.env"
 if [[ ${VALIDATE_LIVE_TOOLS:-0} == 1 ]]; then
   mihomo -v
   caddy version
@@ -95,14 +96,21 @@ for PROXY in ss vless ''; do
   done
 done
 cd /
-render_compose "$COMPOSE_FILE" 1.2.6
-render_compose "$STATE_DIR/reader/both.yaml" 1.2.6 1.1.2
-sed -n '/^  reader:/,/^volumes:/{ /^volumes:/!p; }' "$COMPOSE_FILE" >"$root/plain"
-sed -n '/^  reader:/,/^    environment:/{ /verification.env/d; /^    environment:/!p; }' "$STATE_DIR/reader/both.yaml" >"$root/paired"
-diff -u "$root/plain" "$root/paired"
-[[ $(grep -c 'restart: unless-stopped' "$STATE_DIR/reader/both.yaml") == 2 ]]
-[[ $(grep -c 'driver: none' "$STATE_DIR/reader/both.yaml") == 2 ]]
-grep -Fq 'seccomp=../webview/webview-seccomp.json' "$STATE_DIR/reader/both.yaml"
-grep -Fq 'condition: service_healthy' "$STATE_DIR/reader/both.yaml"
+bind=127.0.0.1 listen_port=8050 remote_url="" WEBVIEW_TAG="" READER_PUBLIC_PORT=443 READER_VERSION=1.3.0
+render_service "$STATE_DIR" reader
+cp "$COMPOSE_FILE" "$root/plain"
+WEBVIEW_TAG=2.0.0-lite
+render_service "$STATE_DIR" reader
+render_service "$STATE_DIR" webview
+for file in "$COMPOSE_FILE" "$WEB_COMPOSE"; do
+  grep -q 'restart: unless-stopped' "$file"
+  grep -q 'driver: none' "$file"
+  grep -q 'name: mihomo-next-render' "$file"
+done
+grep -Fq 'seccomp=./webview-seccomp.json' "$WEB_COMPOSE"
 grep -Fq '127.0.0.1:8080:8080' "$COMPOSE_FILE"
-echo 'PASS template layout, identical Reader service and both Compose files'
+grep -Fq 'reader-data:/app/storage' "$COMPOSE_FILE"
+if grep -Eq 'reader-data|ports:' "$WEB_COMPOSE"; then exit 1; fi
+sed '/\.token.env/d; /environment:/d; /REMOTE_WEBVIEW_URL/d; /^$/d' "$COMPOSE_FILE" >"$root/paired"
+sed '/^$/d' "$root/plain" | diff -u - "$root/paired"
+echo 'PASS independent projects, Reader invariants, shared DNS and local-only WebView'

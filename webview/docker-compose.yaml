@@ -1,0 +1,26 @@
+services:
+  webview:
+    image: ghcr.io/1432433gg/webview-next:{{WEBVIEW_VERSION}}
+    container_name: webview-next
+    restart: {{RESTART}}
+    networks:
+      default:
+        aliases: [webview]
+{{PUBLISH}}
+    env_file:
+      - .token.env
+    logging:
+      driver: none
+    init: true
+    shm_size: 256m
+    security_opt:
+      - seccomp=./webview-seccomp.json
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8050/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+networks:
+  default:
+    external: true
+    name: mihomo-next-render
