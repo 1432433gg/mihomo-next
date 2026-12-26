@@ -74,6 +74,8 @@ for damage in 's/FORMAT=1.3.0/FORMAT=1.2.3/' '/^WEBVIEW_TAG=/d' 's/PORT=443/PORT
   baseline_refusal 3
 done
 cp "$root/good" "$INFO_FILE"
+echo invalid >"$STATE_DIR/reader/.remote.env"
+baseline_refusal 3
 rm "$STATE_DIR/reader/.remote.env"
 propose_remote
 baseline_refusal $'4\n6\n3\n1'

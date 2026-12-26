@@ -75,7 +75,8 @@ check_target() {
   docker inspect -f '{{json .Config.Env}}' reader-next | python3 -IB -c '
 import json, sys
 env=json.load(sys.stdin)
-data=open(sys.argv[1]).read().splitlines()
+data=[line for line in open(sys.argv[1]).read().splitlines() if line.strip() and not line.lstrip().startswith("#")]
+assert any(line.startswith("WEBVIEW_INTERACTIVE_TOKEN=") for line in data)
 assert all(line in env for line in data)
 if len(data)==1: assert "REMOTE_WEBVIEW_URL=http://webview:8050" in env' "$2"
   docker exec reader-next test -f /app/storage/sentinel

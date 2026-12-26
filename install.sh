@@ -483,11 +483,10 @@ deployment_files_ready() {
     done
     return 0
   fi
-  if [[ -n $PROXY ]]; then [[ -s $MIHOMO_CONF ]] || return 1; fi
   if has_reader; then
     [[ -s $COMPOSE_FILE && -s $READER_ENV && -f $REMOTE_FILE &&
        -s $STATE_DIR/reader/.reader.env && -s $STATE_DIR/reader/.remote.env &&
-       ! -e $STATE_DIR/reader/.applied-env ]] || return 1
+       ! -e $STATE_DIR/reader/.applied-env && ! -L $STATE_DIR/reader/.applied-env ]] || return 1
   else
     [[ ! -e $COMPOSE_FILE && ! -e $READER_ENV && ! -e $REMOTE_FILE &&
        ! -e $STATE_DIR/reader/.reader.env && ! -e $STATE_DIR/reader/.remote.env ]] || return 1
@@ -499,6 +498,10 @@ deployment_files_ready() {
     [[ ! -e $WEB_COMPOSE && ! -e $PROFILE_FILE && ! -e $TOKEN_FILE && ! -e $BIND_FILE &&
        ! -e $WEBVIEW_DIR/.token.env && ! -e $WEBVIEW_DIR/.listener.env ]] || return 1
   fi
+  # Check the private baseline, leaving invalid pending edits visible on the
+  # sync pages. Do this before reinstall dependency and clock setup.
+  local endpoint effective_key remote_url remote_key local_key bind listen_port
+  read_pair "$STATE_DIR"
 }
 
 save_info() {
@@ -1060,7 +1063,7 @@ edition_name() { local edition=${1##*-}; echo "${edition^}"; }
 # Parse as data. Only accept literal values with identical meaning to both
 # Compose generations. Never pass credentials in argv or print parser errors.
 pair_data() {
-  python3 -IB - "$1" "$2" 2>/dev/null <<'PY'
+  command python3 -IB - "$1" "$2" 2>/dev/null <<'PY'
 import ipaddress, re, sys
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -2922,6 +2925,14 @@ menu() (
       connection_menu || return 1
       if (( back )); then continue; fi
       return 0
+    fi
+    # Keep Connection's read-only warning available for missing proxy YAML.
+    if [[ $choice =~ ^[1-4]$ && -f $INFO_FILE ]]; then
+      if [[ -n $PROXY && ( ! -s $MIHOMO_CONF || -L $MIHOMO_CONF ) ]] ||
+         { has_reader && [[ ! -s $CADDY_CONF || -L $CADDY_CONF ]]; }; then
+        print_error "服务配置缺失或不安全，请先备份并检查部署"
+        return 1
+      fi
     fi
     if [[ -z $TEMPLATE_DIR ]]; then
       TEMPLATE_DIR=$(mktemp -d) || return 1
