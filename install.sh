@@ -410,16 +410,13 @@ time_sync_state() {
 
 # Read only known keys as data. Never execute a saved configuration.
 STATE_KEYS=(PROXY DOMAIN VLESS_PORT UUID PRIVATE_KEY PUBLIC_KEY SS_PORT SS_PASSWORD READER_PUBLIC_PORT READER_VERSION
-  SS_CIPHER SS_UDP VLESS_FLOW VLESS_SNI SHORT_ID WEBVIEW_TAG)
+  SS_CIPHER SS_UDP VLESS_FLOW VLESS_SNI SHORT_ID WEBVIEW_TAG DEPLOYMENT_FORMAT)
 load_info() {
   local key value line
   local -A seen=()
   for key in "${STATE_KEYS[@]}"; do printf -v "$key" '%s' ''; done
   SS_CIPHER=$DEFAULT_SS_CIPHER SS_UDP=true VLESS_FLOW=xtls-rprx-vision
-  if [[ -e $STATE_DIR/info.conf ]]; then
-    DEPLOYMENT=旧版本安装，请重装系统
-    return 0
-  fi
+  [[ ! -e $STATE_DIR/info.conf && ! -L $STATE_DIR/info.conf ]] || return 1
   safe_workspace || return 1
   DEPLOYMENT=未安装
   if [[ ! -e $INFO_FILE ]]; then
@@ -436,6 +433,13 @@ load_info() {
     seen[$key]=1
     printf -v "$key" '%s' "$value"
   done <"$INFO_FILE"
+  [[ $DEPLOYMENT_FORMAT == 1.3.0 && ${#seen[@]} == ${#STATE_KEYS[@]} ]] || return 1
+  for value in "$VLESS_PORT" "$SS_PORT" "$READER_PUBLIC_PORT"; do
+    [[ -z $value ]] || { [[ $value =~ ^[1-9][0-9]{0,4}$ ]] && (( value <= 65535 )); } || return 1
+  done
+  if [[ $PROXY != ss ]]; then [[ -z $SS_PORT && -z $SS_PASSWORD ]] || return 1; fi
+  if [[ $PROXY != vless ]]; then [[ -z $VLESS_PORT && -z $PRIVATE_KEY && -z $PUBLIC_KEY && -z $UUID ]] || return 1; fi
+  if ! has_reader; then [[ -z $DOMAIN && -z $READER_VERSION ]] || return 1; fi
   if has_webview; then
     [[ $WEBVIEW_TAG =~ ^2\.[0-9]+\.[0-9]+-(lite|full)$ && -f $VERSION_FILE &&
       $(<"$VERSION_FILE") == "$WEBVIEW_TAG" && -s $WEB_COMPOSE ]] || return 1
@@ -448,7 +452,7 @@ load_info() {
       [[ -n $UUID && -n $PRIVATE_KEY && -n $PUBLIC_KEY && $VLESS_PORT == "$READER_PUBLIC_PORT" && -n $VLESS_PORT ]] || return 1
       DEPLOYMENT='VLESS Reality + Reader' ;;
     ss)
-      [[ -n $SS_PASSWORD && -n $SS_PORT ]] || return 1
+      [[ -n $SS_PASSWORD && -n $SS_PORT && $SS_PORT != "$READER_PUBLIC_PORT" ]] || return 1
       DEPLOYMENT='Shadowsocks 2022'
       if has_reader; then DEPLOYMENT+=' + Reader'; fi ;;
     '')
@@ -465,8 +469,41 @@ load_info() {
 
 has_reader() { [[ -n $READER_PUBLIC_PORT ]]; }
 
+# A script update never proves the origin of an existing deployment. Reject
+# orphaned state before setup, including records with missing recovery files.
+deployment_files_ready() {
+  local file first
+  if [[ ! -f $INFO_FILE ]]; then
+    if [[ -d $STATE_DIR ]]; then
+      first=$(find "$STATE_DIR" -mindepth 1 -print -quit) || return 1
+      [[ -z $first ]] || return 1
+    fi
+    for file in "$MIHOMO_CONF" "$CADDY_CONF" "$MIHOMO_SERVICE" "$CADDY_SERVICE"; do
+      [[ ! -e $file && ! -L $file ]] || return 1
+    done
+    return 0
+  fi
+  if [[ -n $PROXY ]]; then [[ -s $MIHOMO_CONF ]] || return 1; fi
+  if has_reader; then
+    [[ -s $COMPOSE_FILE && -s $READER_ENV && -f $REMOTE_FILE &&
+       -s $STATE_DIR/reader/.reader.env && -s $STATE_DIR/reader/.remote.env &&
+       ! -e $STATE_DIR/reader/.applied-env ]] || return 1
+  else
+    [[ ! -e $COMPOSE_FILE && ! -e $READER_ENV && ! -e $REMOTE_FILE &&
+       ! -e $STATE_DIR/reader/.reader.env && ! -e $STATE_DIR/reader/.remote.env ]] || return 1
+  fi
+  if has_webview; then
+    [[ -s $PROFILE_FILE && -f $BIND_FILE && -f $TOKEN_FILE &&
+       -s $WEBVIEW_DIR/.token.env && -s $WEBVIEW_DIR/.listener.env ]] || return 1
+  else
+    [[ ! -e $WEB_COMPOSE && ! -e $PROFILE_FILE && ! -e $TOKEN_FILE && ! -e $BIND_FILE &&
+       ! -e $WEBVIEW_DIR/.token.env && ! -e $WEBVIEW_DIR/.listener.env ]] || return 1
+  fi
+}
+
 save_info() {
   local key tmp
+  local DEPLOYMENT_FORMAT=1.3.0
   tmp=$(mktemp "$STATE_DIR/.deployment.XXXXXX") || return 1
   for key in "${STATE_KEYS[@]}"; do
     printf '%s=%s\n' "$key" "${!key}" >>"$tmp" || { rm -f "$tmp"; return 1; }
@@ -1145,19 +1182,37 @@ probe_request() {
 }
 
 probe_pair() {
-  local url=$1
+  local url=$1 edition
   while [[ $url == */ ]]; do url=${url%/}; done
-  probe_request "$url" "$2" "${3:-view}" | python3 -IB -c '
-import json, sys
-raw = sys.stdin.buffer.read(65542)
+  # Buffer only the parsed edition. Even a valid body and HTTP status may
+  # precede a failed transfer. Do not expose the edition until both succeed.
+  edition=$(
+    set -o pipefail
+    probe_request "$url" "$2" "${3:-view}" | python3 -IB -c '
+import json, math, sys
+
+def invalid(_):
+    raise ValueError()
+
+def number(value):
+    n = float(value)
+    return n if math.isfinite(n) else invalid(value)
+
+raw = sys.stdin.buffer.read(65541)
 body, code = raw.rsplit(b"\n", 1)
-d = json.loads(body)
-if (code != b"200" or type(d.get("version")) is not int or d["version"] != 2
+if code != b"200" or len(body) > 65536:
+    sys.exit(1)
+d = json.loads(body.decode("utf-8"), parse_constant=invalid, parse_float=number)
+# Reject unpaired surrogate escapes even in unused response fields.
+json.dumps(d, ensure_ascii=False).encode("utf-8")
+if (type(d.get("version")) is not int or d["version"] != 2
     or type(d.get("timeout_ms")) is not int or not 1 <= d["timeout_ms"] <= 120000
     or d.get("edition") not in ("lite", "full")):
     sys.exit(1)
 print(d["edition"])
 ' 2>/dev/null
+  ) || return 1
+  printf '%s\n' "$edition"
 }
 
 compose_service() {
@@ -1349,9 +1404,13 @@ deploy_projects() (
   local -A old_id=() old_run=() old_ref=() touched=() refs=() ids=()
   local -a written=() files=()
   safe_workspace || { print_error "部署目录或文件不安全"; return 1; }
-  if saved_reader; then have_reader=1; fi
+  if saved_reader; then
+    [[ -s $STATE_DIR/reader/.reader.env && -s $STATE_DIR/reader/.remote.env ]] || return 1
+    have_reader=1
+  fi
   if has_webview; then have_web=1; fi
   read_pair "$STATE_DIR" || { print_error "已保存的 WebView 配置无效"; return 1; }
+  local old_key=$local_key old_bind=$bind old_remote_key=$remote_key
   old_remote=$remote_url old_port=$listen_port
   case $action in
     reader)
@@ -1412,12 +1471,12 @@ deploy_projects() (
       render_template reader/reader.env "$next/reader/reader.env" || return 1
       files+=(reader/reader.env)
     fi
-    if [[ $action == reader || ! -f $next/reader/.reader.env ]]; then
+    if [[ $action == reader ]]; then
       if (( first_reader )); then cp "$next/reader/reader.env" "$next/reader/.reader.env" || return 1
       else cp "$READER_ENV" "$next/reader/.reader.env" || return 1; fi
     fi
     pair_data reader "$next/reader/.reader.env" || return 1
-    if [[ ! -f $next/reader/.remote.env ]]; then
+    if (( first_reader )); then
       [[ ! -e $REMOTE_FILE ]] || return 1
       render_template reader/webview.env "$next/reader/webview.env" &&
         cp "$next/reader/webview.env" "$next/reader/.remote.env" || return 1
@@ -1444,8 +1503,14 @@ deploy_projects() (
       cp "$BIND_FILE" "$next/webview/.listener.env" || return 1
   fi
   read_pair "$next" || { print_error "WebView 配置无效"; return 1; }
+  # Recheck the staged values in case the operator edited the files again.
+  if [[ $action == remote && $old_remote == "$remote_url" && $remote_key == "$old_remote_key" ]] ||
+     [[ $action == local && $old_key == "$local_key" && $old_bind == "$bind" && $old_port == "$listen_port" ]]; then
+    committed=1
+    return 0
+  fi
   if [[ $action == local ]] && has_reader; then
-    if cmp -s "$next/webview/.token.env" "$WEBVIEW_DIR/.token.env"; then change_web=0
+    if [[ $old_key == "$local_key" ]]; then change_web=0
     elif [[ -z $remote_url ]]; then change_reader=1; fi
   fi
   if [[ $action == remote && -n $old_remote && -z $remote_url ]] && has_webview; then change_web=1; fi
@@ -2001,13 +2066,17 @@ update_webview() (
   print_ok "WebView ${edition^} $target 安装完成"
 )
 
+# Invalid input is a pending edit, never equivalent to an empty override.
 pair_changed() {
+  local parsed
   if [[ $1 == remote ]]; then
-    [[ -e $REMOTE_FILE || -e $STATE_DIR/reader/.remote.env ]] &&
-      ! cmp -s "$REMOTE_FILE" "$STATE_DIR/reader/.remote.env"
+    parsed=$(pair_data remote "$REMOTE_FILE") || return 0
+    [[ $parsed != "${remote_url}${remote_key:+ $remote_key}" ]]
   else
-    ! cmp -s "$TOKEN_FILE" "$WEBVIEW_DIR/.token.env" ||
-      ! cmp -s "$BIND_FILE" "$WEBVIEW_DIR/.listener.env"
+    parsed=$(pair_data token "$TOKEN_FILE") || return 0
+    [[ $parsed == "$local_key" ]] || return 0
+    parsed=$(pair_data listener "$BIND_FILE") || return 0
+    [[ $parsed != "$bind $listen_port" ]]
   fi
 }
 
@@ -2816,14 +2885,21 @@ menu() (
   # Serialize against other installer invocations without creating a lock file.
   exec 9<"${STATE_DIR%/*}" || return 1
   flock -x 9 || return 1
-  load_info || { print_error "安装记录无效，请检查 $INFO_FILE"; return 1; }
+  if ! load_info || ! deployment_files_ready; then
+    print_error "仅支持安装脚本 1.3.0 起创建的部署。检测到旧版或不完整的安装记录，未更改服务。"
+    echo "请先备份配置、凭据和数据卷，再在干净环境中重新安装所需服务，无需重装 Linux。"
+    echo -e "${Green}9.${Font}  更新脚本"
+    echo -e "${Green}0.${Font}  退出脚本"
+    read -rp "请输入数字：" choice || return 0
+    case $choice in
+      0) return 0 ;;
+      9) exec 9<&-; update_script; return $? ;;
+      *) return 1 ;;
+    esac
+  fi
   while :; do
     show_menu
     read -rp "请输入数字：" choice || return 0
-    if [[ $choice =~ ^[1-6]$ && -e $STATE_DIR/info.conf ]]; then
-      print_error "这是旧版本的安装，请重装系统后再使用 1.3.0"
-      return 1
-    fi
     case $choice in
       0) return 0 ;;
       9) exec 9<&-; update_script; return $? ;;

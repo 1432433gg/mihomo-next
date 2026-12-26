@@ -223,9 +223,8 @@ reset legacy-reader
 READER_INSTALL_VERSION=1.2.7
 run_ok $'3\nexample.invalid\n443'
 unset READER_INSTALL_VERSION
-# Simulate a plain pre-1.3 project with no managed override or applied files.
-rm "$REMOTE_FILE" "$STATE_DIR/reader/.reader.env" "$STATE_DIR/reader/.remote.env"
-sed -i 's/\.reader.env/reader.env/; /^networks:/,$d' "$COMPOSE_FILE"
+# The component version is independent of the installer baseline.
+has 'DEPLOYMENT_FORMAT=1.3.0' "$INFO_FILE"
 run_fail $'4\n6\n1\n2.0.0'
 has '请先更新 Reader' "$root/output"
 [[ ! -f $VERSION_FILE ]]

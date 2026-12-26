@@ -3,6 +3,7 @@
 set -Eeuo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 source "$repo/install.sh"
+source "$repo/tests/reader-state.sh"
 umask 077
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
@@ -67,6 +68,7 @@ PY
       cp "$MIHOMO_CONF" yaml-before
     fi
     write_caddy_config
+    fixture_reader_state
     save_info
     cp "$INFO_FILE" saved
     value=:443

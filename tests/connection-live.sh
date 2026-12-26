@@ -8,6 +8,7 @@ fi
 [[ $EUID == 0 && $(readlink /proc/1/ns/net) != "$(readlink /proc/self/ns/net)" ]]
 repo=$(cd "$(dirname "$0")/.." && pwd)
 source "$repo/install.sh"
+source "$repo/tests/reader-state.sh"
 umask 077
 root=$(mktemp -d)
 unit=connection-test-$$.service
@@ -332,6 +333,7 @@ rotate password
 apply 'SS same-port password TCP and UDP'
 combined
 DOMAIN=example.invalid READER_PUBLIC_PORT=443 READER_VERSION=latest
+fixture_reader_state
 save_info
 write_caddy_config
 cp "$MIHOMO_CONF" "$root/valid"

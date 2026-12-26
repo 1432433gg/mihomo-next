@@ -4,6 +4,14 @@ Run as root on Debian 10+ or Ubuntu 20.04+, amd64 or arm64. Docker deployments s
 
 **The first installation, including standalone WebView, stops and disables ufw and nftables.** Set access controls outside the host first. Keep WebView on loopback or an encrypted private network. Restrict inbound traffic to trusted Reader hosts. Docker port publishing can bypass host firewall rules. The installer sets Asia/Shanghai time and configures chrony with Google time servers.
 
+## Deployment compatibility and backups
+
+Installer **1.3.0 is the first supported deployment baseline**. Only deployments created with this format support in-place management. Updating the script, installing a newer Reader image or editing a WebView override does not migrate a 1.2.x or earlier installation. The installer refuses legacy, incomplete and ambiguous records before setup. This includes proxy-only deployments and installations without WebView. Never add a format marker by hand.
+
+1. Back up the existing configuration, certificates, credentials, pending edits and Reader storage before changing services. Keep a private copy of the paths listed below, including hidden files. Use a consistent snapshot or stop writes while backing up the Reader volume. Verify that the backup can be restored.
+2. Use a clean host or an isolated clean service environment with no conflicting ports, service units, project names, volumes or installer files. Reinstalling Linux is unnecessary. The script never removes the previous installation for you.
+3. Run the current installer there and select the desired services. Restore compatible application data from the verified backup with the application stopped. Reapply settings through the supported files and menus. Keep the fresh deployment record and applied files. Verify access and data before retiring the previous installation.
+
 ## Run the installer
 
 ```bash
@@ -50,7 +58,7 @@ Both WebView pages display copyable **live secrets** to root. Keep terminal reco
 
 Use an IP literal for the binding and a free port from 1 to 65535, excluding reserved ports. Use a remote base URL without credentials, query or fragment. Keys must have at least 32 bytes. Hex or base64 works. Do not put pairing variables into `reader/reader.env`.
 
-A pending change shows the previous applied values until you synchronize that page. Viewing a page never applies edits. On failure, check the address, key, port, image and network, then correct the pending file and retry. If automatic recovery is incomplete, keep the reported private backup and inspect service state before retrying.
+Comments, blank lines, line endings and assignment order alone do not trigger synchronization. Invalid edits remain pending until corrected. A pending change shows the previous applied values until you synchronize that page. Viewing a page never applies edits. On failure, check the address, key, port, image and network, then correct the pending file and retry. If automatic recovery is incomplete, keep the reported private backup and inspect service state before retrying.
 
 ## Component versions and proxy details
 

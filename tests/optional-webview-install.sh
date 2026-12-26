@@ -308,6 +308,7 @@ wget() {
 }
 : >"$root/chrony"
 
+python3 -IB "$repo/tests/webview-transport.py"
 entry=menu
 validator=""
 SCRIPT_DIR=$root/no-local-templates
@@ -368,7 +369,7 @@ mkdir -p "$STATE_DIR"
 echo 'MODE=reality' >"$STATE_DIR/info.conf"
 for choice in 1 2 3 4 5 6; do
   unchanged "$choice"
-  has '这是旧版本的安装，请重装系统后再使用 1.3.0' "$root/output"
+  has '仅支持安装脚本 1.3.0 起创建的部署' "$root/output"
 done
 capture legacy
 
@@ -689,5 +690,6 @@ for entry in plugin standalone; do
   test_images reader 5 webview 1.3.0 1.3.1
   test_images webview $'6\n1' reader 2.0.1 2.0.2
   source "$repo/tests/webview-cases.sh"
+  source "$repo/tests/webview-plan2.sh"
   SCRIPT_DIR=$repo
 done

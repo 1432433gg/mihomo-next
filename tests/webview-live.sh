@@ -81,6 +81,20 @@ if len(data)==1: assert "REMOTE_WEBVIEW_URL=http://webview:8050" in env' "$2"
   docker exec reader-next test -f /app/storage/sentinel
 }
 check_target lite "$TOKEN_FILE"
+live_noop() {
+  local before after
+  before=$(docker inspect -f '{{.Id}} {{.RestartCount}} {{.State.StartedAt}}' reader-next webview-next)
+  pair_page "$1" <<<$'1\n0' >"$root/view"
+  grep -q 同步成功 "$root/view"
+  if grep -q 配置已变更 "$root/view"; then exit 1; fi
+  after=$(docker inspect -f '{{.Id}} {{.RestartCount}} {{.State.StartedAt}}' reader-next webview-next)
+  [[ $before == "$after" ]]
+  echo "PASS $1 comments and formatting, identical IDs, restart counts and start times (Reader, WebView)"
+  echo "$after"
+}
+printf '\n# key note\n' >>"$TOKEN_FILE"
+printf '# local\r\nWEBVIEW_PORT=18050\r\nWEBVIEW_BIND=127.0.0.2' >"$BIND_FILE"
+live_noop local
 echo 'PASS local Lite with Reader 1.3.0, external port removed'
 printf 'WEBVIEW_INTERACTIVE_TOKEN=%s\n' "$(openssl rand -hex 32)" >"$root/peer.env"
 docker run -d --name peer --network "$RENDER_NET" --env-file "$root/peer.env" \
@@ -100,6 +114,8 @@ echo 'PASS healthy Full peer with bad key rejected before switching'
 cp "$root/valid" "$REMOTE_FILE"
 deploy_projects remote
 check_target full "$REMOTE_FILE"
+printf '\n# override note\n' >>"$REMOTE_FILE"
+live_noop remote
 check_service webview false
 echo 'PASS remote Full authenticated, local Lite stopped'
 docker stop peer >/dev/null

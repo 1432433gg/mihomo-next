@@ -77,6 +77,7 @@ for old in 1.1.2 1.2.0 1.2.1 1.2.3; do
   printf 'launch %s\ndownload %s\nreplace %s\nlaunch 1.3.0\n' \
     "$old" "$SELF_UPDATE_URL" "$SELF_UPDATE_INSTALLER" >expected
   diff -u expected "$SELF_UPDATE_TRACE"
+  grep -Fq "请先备份" upgrade.log
   cmp state/deployment.conf saved
   echo "PASS $old item $input replacement and single relaunch"
 done

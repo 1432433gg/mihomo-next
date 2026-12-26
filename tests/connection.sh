@@ -3,6 +3,7 @@
 set -Eeuo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 source "$repo/install.sh"
+source "$repo/tests/reader-state.sh"
 umask 077
 root=$(mktemp -d)
 export root scenario=normal
@@ -102,9 +103,12 @@ PY
     fi
     if [[ -n $PROXY ]]; then write_mihomo_config; fi
     save_info
-    # Simulate the original ten-key 1.2.0 record.
-    head -10 "$INFO_FILE" >old
-    cp old "$INFO_FILE"
+    if has_reader; then
+      fixture_reader_state
+    else
+      rm -f "$COMPOSE_FILE" "$READER_ENV" "$REMOTE_FILE" "$STATE_DIR/reader/"{.remote.env,.reader.env}
+    fi
+    cp "$INFO_FILE" old
     view 5
     check_saved
     if grep -Eq '密码：|UUID：|访问地址：|端口：|公钥|Short ID|https://reader.invalid' plain; then exit 1; fi
@@ -211,10 +215,9 @@ READER_PUBLIC_PORT=443 READER_VERSION=latest DOMAIN=reader.invalid
 write_mihomo_config
 write_caddy_config
 save_info
-mkdir -p "$STATE_DIR/reader" "$WEBVIEW_DIR"
-echo fixture >"$COMPOSE_FILE"
-echo marker >"$TOKEN_FILE"
-sha256sum "$CADDY_CONF" "$COMPOSE_FILE" "$TOKEN_FILE" >unrelated
+fixture_reader_state
+echo '# pending edit' >>"$REMOTE_FILE"
+sha256sum "$CADDY_CONF" "$COMPOSE_FILE" "$REMOTE_FILE" >unrelated
 cp "$INFO_FILE" old
 cp "$MIHOMO_CONF" base
 sed -i 's/port: 15555/port:   "15555" # comment/' "$MIHOMO_CONF"

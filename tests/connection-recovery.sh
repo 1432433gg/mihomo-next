@@ -3,6 +3,7 @@
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 source "$repo/install.sh"
+source "$repo/tests/reader-state.sh"
 umask 077
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
@@ -14,6 +15,7 @@ MIHOMO_CONF_DIR=$root/server
 MIHOMO_CONF=$MIHOMO_CONF_DIR/config.yaml
 CADDY_CONF=$root/caddy.json
 mkdir -p "$STATE_DIR/reader" "$MIHOMO_CONF_DIR"
+fixture_reader_state
 echo volume >"$COMPOSE_FILE"
 echo settings >"$READER_ENV"
 is_root() { :; }
