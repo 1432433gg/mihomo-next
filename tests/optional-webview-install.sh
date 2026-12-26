@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Set COMPOSE_V1 and COMPOSE_V2 to validator executable paths to run real config checks.
 set -euo pipefail
-trap 'echo "FAIL fixture line $LINENO ($entry $name)" >&2' ERR
+set -E
+trap 'echo "FAIL fixture ${BASH_SOURCE[0]}:$LINENO ($entry $name)" >&2' ERR
 repo=$(cd "$(dirname "$0")/.." && pwd)
 source "$repo/install.sh"
 root=$(mktemp -d)
@@ -187,7 +188,9 @@ mock_compose() {
       health=running
       if [[ $service == webview ]]; then health=healthy; fi
       if [[ $running == false ]]; then health=exited; fi
+      if [[ -f $STATE_DIR/$service.count ]]; then generation=$(<"$STATE_DIR/$service.count"); fi
       ((generation+=1))
+      echo "$generation" >"$STATE_DIR/$service.count"
       if [[ -f $STATE_DIR/fail-$service ]]; then
         read -r health_failure <"$STATE_DIR/fail-$service"
         rm "$STATE_DIR/fail-$service"
@@ -230,9 +233,8 @@ probe_request() {
     [[ $2 == "$remote_secret" && ${offline:-0} == 0 ]] || return 1
     edition=full
   fi
-  printf '%s\n%s' "${reply:-}" "${code:-200}" | {
-    if [[ ${reply:-} ]]; then cat; else printf '{"version":2,"timeout_ms":4000,"edition":"%s"}\n%s' "$edition" "${code:-200}"; fi
-  }
+  if [[ ${reply:-} ]]; then printf '%s\n%s' "$reply" "${code:-200}"
+  else printf '{"version":2,"timeout_ms":4000,"edition":"%s"}\n%s' "$edition" "${code:-200}"; fi
 }
 
 record_files() {
@@ -598,7 +600,7 @@ for entry in plugin standalone; do
   touch "$root/fail-caddy"
   cp "$COMPOSE_FILE" "$root/before"
   run_fail 3
-  has '已恢复原部署' "$root/output"
+  has '已恢复原部署' "$root/output" || { tail -n 12 "$calls"; fail 'Reader recovery'; }
   cmp "$COMPOSE_FILE" "$root/before"
   rm "$root/fail-caddy"
   run_ok 3
@@ -663,8 +665,7 @@ for entry in plugin standalone; do
       else
         (
           mv() {
-            if [[ $service == reader && ${!#} == "$INFO_FILE" ]] ||
-               [[ $service == webview && ${!#} == "$VERSION_FILE" ]]; then return 1; fi
+            if [[ ${!#} == "$INFO_FILE" ]]; then return 1; fi
             command mv "$@"
           }
           run_fail "$select"
