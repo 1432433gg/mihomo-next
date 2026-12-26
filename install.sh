@@ -1224,7 +1224,7 @@ service_matches() {
     status=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$service-next") || return 1
     case $status in
       healthy) return 0 ;;
-      running) [[ $service == reader ]]; return ;;
+      running) [[ $service == reader ]] || return 1; return 0 ;;
       starting|created|restarting) sleep 2 ;;
       *) return 1 ;;
     esac
@@ -1266,7 +1266,10 @@ restore_projects() {
       docker image tag "${old_id[$service]}" "${old_ref[$service]}" >/dev/null || failed=1
     fi
     if [[ ${touched[$service]:-} ]]; then
-      replace_service "$service" "${old_ref[$service]} ${old_id[$service]}" "${old_run[$service]}" || failed=1
+      if ! replace_service "$service" "${old_ref[$service]} ${old_id[$service]}" "${old_run[$service]}"; then
+        print_error "$service 恢复后状态或镜像不符"
+        failed=1
+      fi
     fi
   done
   return "$failed"

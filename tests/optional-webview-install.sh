@@ -599,7 +599,7 @@ for entry in plugin standalone; do
   touch "$root/fail-caddy"
   cp "$COMPOSE_FILE" "$root/before"
   run_fail 3
-  has '已恢复原部署' "$root/output" || { tail -n 12 "$calls"; fail 'Reader recovery'; }
+  has '已恢复原部署' "$root/output" || { tail -n 12 "$calls"; cat "$STATE_DIR/reader.container"; fail 'Reader recovery'; }
   cmp "$COMPOSE_FILE" "$root/before"
   rm "$root/fail-caddy"
   run_ok 3
