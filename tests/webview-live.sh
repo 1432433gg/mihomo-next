@@ -91,6 +91,13 @@ for i in {1..30}; do
   if docker exec peer node -e 'fetch("http://127.0.0.1:8050/health").then(r=>process.exit(r.ok?0:1))' 2>/dev/null; then break; fi
   sleep 1
 done
+cp "$REMOTE_FILE" "$root/valid"
+sed -i 's/TOKEN=/TOKEN=wrong/' "$REMOTE_FILE"
+if deploy_projects remote; then exit 1; fi
+check_target lite "$TOKEN_FILE"
+check_service webview true
+echo 'PASS healthy Full peer with bad key rejected before switching'
+cp "$root/valid" "$REMOTE_FILE"
 deploy_projects remote
 check_target full "$REMOTE_FILE"
 check_service webview false

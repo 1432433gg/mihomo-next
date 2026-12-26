@@ -1167,7 +1167,7 @@ compose_service() {
 }
 
 render_service() {
-  local dir=$1 service=$2 pairing="" publish="" restart=unless-stopped host=$bind
+  local service=$2 pairing="" publish="" restart=unless-stopped host=$bind
   local file=$1/$2/docker-compose.yaml COMPOSE_PROJECT=$2-next
   if [[ $service == reader ]]; then
     if [[ -n $remote_url ]]; then
@@ -1226,7 +1226,7 @@ inspect_image() {
   [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
   # Earlier official Reader images have a version label but no OCI title.
   if [[ $title != "$service-next" ]]; then
-    [[ $service == reader && -z $endpoint && ( -z $title || $title == "<no value>" ) ]] &&
+    [[ $service == reader && ( -z $title || $title == "<no value>" ) ]] &&
       version_gt 1.3.0 "$version" || return 1
   fi
   if [[ $service == webview ]]; then
@@ -1509,8 +1509,8 @@ deploy_projects() (
       [[ $(probe_pair "$endpoint" "$effective_key" apply) == "${WEBVIEW_TAG##*-}" ]] || return 1
     fi
     apply_service reader "${old_run[reader]:-true}" || return 1
+    reader_pair_matches || { print_error "Reader 对接配置未生效"; return 1; }
   fi
-  if (( change_reader )); then reader_pair_matches || return 1; fi
   if [[ $endpoint == "$LOCAL_URL" && ${web_run:-true} == true ]] && (( change_reader || change_web )); then
     [[ $(probe_pair "$endpoint" "$effective_key" apply) == "${WEBVIEW_TAG##*-}" ]] || return 1
   elif [[ $action == remote && -n $remote_url ]]; then
@@ -1983,6 +1983,10 @@ update_webview() (
     return 1
   fi
   if [[ ! -e $INFO_FILE ]]; then
+    if [[ -e $COMPOSE_FILE || -e $PROFILE_FILE || -e $TOKEN_FILE || -e $BIND_FILE ]]; then
+      print_error "发现未登记的部署文件，请先检查安装目录"
+      return 1
+    fi
     mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR" || return 1
     install_deps || return 1
   fi
@@ -2010,7 +2014,7 @@ pair_changed() {
 pair_field() { printf '%s：%b%s%b\n' "$1" "$Blue" "$2" "$Font"; }
 
 pair_page() {
-  local page=$1 selection title edition status
+  local page=$1 selection title edition
   local endpoint effective_key remote_url remote_key local_key bind listen_port
   if [[ $page == remote ]]; then
     has_reader || { print_error "请先安装 Reader"; return 1; }

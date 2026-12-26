@@ -10,6 +10,10 @@ for option in 1 3; do
   run_ok $'4\n0\n5'
   check_management '更新 Docker' '管理 WebView'
   capture standalone
+  run_ok $'4\n2\n4\n0\n0'
+  has '127.0.0.1' "$root/output"
+  has '8050' "$root/output"
+  if grep -Eq 'compose up|compose stop|probe-' "$calls"; then fail 'view changed runtime'; fi
   cp "$TOKEN_FILE" "$root/saved-token"
   echo startup >"$STATE_DIR/fail-reader"
   run_fail "$option"$'\nexample.invalid\n443'
@@ -42,6 +46,13 @@ has 未对接 "$root/output"
 echo "PASS $entry remote-only Reader, pair and clear"
 SCRIPT_DIR=$repo
 
+capture_page() {
+  # Limit output to the page itself. Omit all values of both sensitive fields.
+  sed -E 's/\x1B\[[0-9;]*[mK]//g' "$root/output" |
+    sed -n '/^—————— 对接 WebView ——————$/,/^0\.  返回主菜单$/p; /^—————— 查看 WebView ——————$/,/^0\.  返回主菜单$/p' |
+    sed -E 's/^(密钥|地址)：.*/\1：[redacted]/'
+}
+
 # An already applied remote must not be replaced when it disappears.
 propose_remote
 sync_page 3 成功
@@ -51,6 +62,7 @@ has ' false exited ' "$STATE_DIR/webview.container"
 has 'restart: "no"' "$WEB_COMPOSE"
 run_ok $'4\n6\n3\n0\n0'
 has 连接失败 "$root/output" && has 未知 "$root/output" || fail outage
+capture_page
 run_ok $'4\n5\n1.3.0'
 run_ok $'4\n6\n2\n2.0.0'
 has '2.0.0-full-default false exited' "$STATE_DIR/webview.container"
@@ -79,6 +91,7 @@ cp "$WEBVIEW_DIR/.token.env" "$root/applied"
 run_ok $'4\n6\n3\n0\n0'
 has 配置已变更 "$root/output"
 has 以下为上次保存的信息 "$root/output"
+capture_page
 if has probe-remote "$calls"; then fail 'pending key probed'; fi
 for reply in 'not-json' '{"version":1,"timeout_ms":300,"edition":"full"}' \
     '{"version":2,"edition":"other","timeout_ms":1}' '{"version":2,"edition":"lite","timeout_ms":120001}' \
@@ -129,6 +142,7 @@ cmp "$WEBVIEW_DIR/.token.env" "$root/applied"
 cp "$STATE_DIR/reader.container" "$root/peer-reader"
 cp "$repo/reader/webview.env" "$REMOTE_FILE"
 sync_page 4 成功
+capture_page
 cmp "$STATE_DIR/reader.container" "$root/peer-reader"
 cmp "$WEBVIEW_DIR/.token.env" "$root/pending"
 has ' false exited ' "$STATE_DIR/webview.container"
@@ -209,6 +223,9 @@ reset legacy-reader
 READER_INSTALL_VERSION=1.2.7
 run_ok $'3\nexample.invalid\n443'
 unset READER_INSTALL_VERSION
+# Simulate a plain pre-1.3 project with no managed override or applied files.
+rm "$REMOTE_FILE" "$STATE_DIR/reader/.reader.env" "$STATE_DIR/reader/.remote.env"
+sed -i 's/\.reader.env/reader.env/; /^networks:/,$d' "$COMPOSE_FILE"
 run_fail $'4\n6\n1\n2.0.0'
 has '请先更新 Reader' "$root/output"
 [[ ! -f $VERSION_FILE ]]
