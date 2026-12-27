@@ -125,4 +125,6 @@
   [[ ! -s $calls && ! -s $downloads ]]
   has keep "$WEBVIEW_DIR/unknown"
   echo "PASS $entry R6 unknown file preserved, incomplete recovery warning and backup, retry guarded"
+
+  source "$repo/tests/deployment-save.sh"
 )

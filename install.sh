@@ -504,14 +504,23 @@ deployment_files_ready() {
   read_pair "$STATE_DIR"
 }
 
+# A failed save returns 1 after cleanup, or 2 if recovery evidence must
+# be retained by both the ingress and project transactions.
 save_info() {
-  local key tmp
+  local key tmp complete=1
   local DEPLOYMENT_FORMAT=1.3.0
   tmp=$(mktemp "$STATE_DIR/.deployment.XXXXXX") || return 1
   for key in "${STATE_KEYS[@]}"; do
-    printf '%s=%s\n' "$key" "${!key}" >>"$tmp" || { rm -f "$tmp"; return 1; }
+    printf '%s=%s\n' "$key" "${!key}" >>"$tmp" || { complete=0; break; }
   done
-  chmod 600 "$tmp" && mv -fT "$tmp" "$INFO_FILE"
+  if (( complete )) && chmod 600 "$tmp" && mv -fT "$tmp" "$INFO_FILE"; then
+    return 0
+  fi
+  if ! rm -f -- "$tmp"; then
+    print_error "自动恢复未完成，无法清理临时部署记录 $tmp"
+    return 2
+  fi
+  return 1
 }
 
 deployment_line() {
@@ -1380,7 +1389,7 @@ restore_projects() {
 
 finish_projects() {
   if (( ! committed )); then
-    if ! restore_projects; then
+    if ! restore_projects || (( recovery_incomplete )); then
       print_error "自动恢复未完成，请检查 Docker 和备份目录 $work"
       return 1
     fi
@@ -1419,7 +1428,7 @@ apply_service() {
 deploy_projects() (
   umask 077
   local action=$1 target=${2:-} completion=${3:-save-info} explicit=${4:-0}
-  local stop_local=0
+  local stop_local=0 recovery_incomplete=0
   local saved_tag=$WEBVIEW_TAG
   local work next backup service path details desired image_id pulled="" committed=0
   local have_reader=0 have_web=0 change_reader=0 change_web=0 first_reader=0 first_web=0
@@ -1616,8 +1625,14 @@ deploy_projects() (
     fi
   fi
   if [[ $action == webview ]]; then apply_file webview/version || return 1; fi
-  if [[ $completion == save-info ]]; then save_info || return 1
-  else apply_ingress "$completion" install || return 1; fi
+  if [[ $completion == save-info ]]; then
+    save_info
+  else
+    apply_ingress "$completion" install
+  fi || {
+    if [[ $? == 2 ]]; then recovery_incomplete=1; fi
+    return 1
+  }
   committed=1
 )
 
@@ -1755,9 +1770,12 @@ apply_ingress() (
       ((committed+=1))
     done
   fi
-  if [[ $operation != config || $committed == "${#files[@]}" ]] &&
-     configure_ingress "$component" "$operation"; then
-    return 0
+  if [[ $operation != config || $committed == "${#files[@]}" ]]; then
+    if configure_ingress "$component" "$operation"; then
+      return 0
+    elif [[ $? == 2 ]]; then
+      restored=0
+    fi
   fi
 
   # Stop partially configured services before restoring their units, binaries and config.
@@ -1796,6 +1814,7 @@ apply_ingress() (
   else
     print_error "入口自动恢复失败，原文件备份保存在 $snapshot"
     snapshot=""
+    return 2
   fi
   return 1
 )
