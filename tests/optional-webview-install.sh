@@ -14,7 +14,9 @@ has() { grep -Fq -- "$1" "$2"; }
 reset() {
   name=$1
   local host=$root/$entry-$name/etc
-  mkdir -p "$host"
+  # Docker metadata must not create an installer record after a failed start.
+  engine=${host%/*}/docker
+  mkdir -p "$host" "$engine"
   STATE_DIR=$host/mihomo-next
   state_paths
   MIHOMO_CONF_DIR=$host/mihomo
@@ -42,7 +44,7 @@ install_deps() { echo install-deps >>"$calls"; }
 domain_check() { [[ $DOMAIN == example.invalid ]]; }
 configure_chrony() { echo sync >>"$calls"; configure_chrony_file "$root/chrony"; }
 disable_firewall() { echo firewall >>"$calls"; }
-install_docker() { echo docker-install >>"$calls"; }
+install_docker() { echo docker-install >>"$calls"; engine_missing=0; }
 install_mihomo() { echo "install-mihomo $*" >>"$calls"; }
 install_caddy() { echo "install-caddy $*" >>"$calls"; }
 check_caddy_config() { [[ ! -f $root/fail-caddy ]]; }
@@ -79,8 +81,8 @@ congestion_state() { echo fixture; }
 github_latest_tag() { echo "latest $1" >>"$calls"; echo "${fixture_latest:-v2.0.0}"; }
 
 image_id() {
-  if [[ -f $STATE_DIR/${1##*:}.tag ]]; then
-    cat "$STATE_DIR/${1##*:}.tag"
+  if [[ -f $engine/${1##*:}.tag ]]; then
+    cat "$engine/${1##*:}.tag"
   else
     printf 'sha256:%s-%s\n' "${1##*/}" default
   fi
@@ -91,11 +93,11 @@ docker() {
     compose) shift; [[ $entry == plugin ]] && mock_compose "$@" ;;
     pull)
       echo "pull $2" >>"$calls"
-      [[ $2 != *:missing && $2 != *:2.9.9-* && $2 != *:1.9.9 ]] && echo "sha256:${2##*/}-${fixture_digest:-default}" >"$STATE_DIR/${2##*:}.tag"
+      [[ $2 != *:missing && $2 != *:2.9.9-* && $2 != *:1.9.9 ]] && echo "sha256:${2##*/}-${fixture_digest:-default}" >"$engine/${2##*:}.tag"
       ;;
     image)
       if [[ $2 == tag ]]; then
-        echo "$3" >"$STATE_DIR/${4##*:}.tag"
+        echo "$3" >"$engine/${4##*:}.tag"
       elif [[ $4 == '{{.Id}}' ]]; then
         image_id "$5"
       else
@@ -113,15 +115,20 @@ docker() {
         esac
       fi
       ;;
-    info) echo '["name=seccomp,profile=builtin"]' ;;
+    info) [[ ${engine_missing:-0} == 0 ]] || return 1; echo '["name=seccomp,profile=builtin"]' ;;
     network) echo 1 ;;
     ps)
+      if [[ -n ${orphan_project:-} && $* == *"project=$orphan_project-next"* ]]; then
+        echo "$orphan_project-next $orphan_project"
+        return 0
+      fi
       case "$*" in
         *project=reader-next*) if [[ -f $STATE_DIR/reader.container ]]; then echo 'reader-next reader'; fi ;;
         *project=webview-next*) if [[ -f $STATE_DIR/webview.container ]]; then echo 'webview-next webview'; fi ;;
       esac
       ;;
     inspect)
+      if [[ -n ${orphan_name:-} && $2 == "$orphan_name-next" ]]; then return 0; fi
       local format="" service ref id running health generation
       if [[ $2 == -f ]]; then format=$3; shift 2; fi
       case "$2" in
@@ -194,9 +201,13 @@ mock_compose() {
       health=running
       if [[ $service == webview ]]; then health=healthy; fi
       if [[ $running == false ]]; then health=exited; fi
-      if [[ -f $STATE_DIR/$service.count ]]; then generation=$(<"$STATE_DIR/$service.count"); fi
+      if [[ -f $engine/$service.count ]]; then generation=$(<"$engine/$service.count"); fi
       ((generation+=1))
-      echo "$generation" >"$STATE_DIR/$service.count"
+      echo "$generation" >"$engine/$service.count"
+      if [[ ${fail_first:-} == "$service" ]]; then
+        printf '%s %s false created %s\n' "$ref" "$id" "$generation" >"$STATE_DIR/$service.container"
+        return 1
+      fi
       if [[ -f $STATE_DIR/fail-$service ]]; then
         read -r health_failure <"$STATE_DIR/fail-$service"
         rm "$STATE_DIR/fail-$service"
@@ -557,8 +568,9 @@ SCRIPT_DIR=$repo
 
 for entry in plugin standalone; do
   if [[ $entry == plugin ]]; then validator=${COMPOSE_V2:-}; else validator=${COMPOSE_V1:-}; fi
-  reset webview
   SCRIPT_DIR=$repo
+  source "$repo/tests/deployment-ownership.sh"
+  reset webview
   run_ok $'3\nexample.invalid\n443'
   requests
   [[ ! -e $WEBVIEW_DIR ]] || fail 'unexpected WebView'

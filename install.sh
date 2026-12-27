@@ -1276,6 +1276,19 @@ owned_service() {
   fi
 }
 
+# On a new host a working daemon can reveal conflicts before dependency,
+# firewall or clock setup. deploy_projects checks again after engine setup.
+check_fresh_projects() {
+  local service
+  docker info >/dev/null 2>&1 || return 0
+  for service in reader webview; do
+    owned_service "$service" 0 || {
+      print_error "$service-next 项目或容器归属不明确，请先备份并检查现有部署"
+      return 1
+    }
+  done
+}
+
 inspect_image() {
   local service=$1 id=$2 tag=$3 version title edition
   title=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.title"}}' "$id") || return 1
@@ -1355,6 +1368,13 @@ restore_projects() {
       fi
     fi
   done
+  # Never remove an existing directory, a replacement or unknown contents.
+  # rmdir refuses nonempty paths. Keep the recovery workspace on any failure.
+  for path in "${!created_dirs[@]}"; do
+    [[ -d $path && -O $path && ! -L $path && -n ${created_dirs[$path]} &&
+       $(stat -c '%d:%i' -- "$path") == "${created_dirs[$path]}" ]] &&
+      rmdir -- "$path" 2>/dev/null || failed=1
+  done
   return "$failed"
 }
 
@@ -1404,7 +1424,7 @@ deploy_projects() (
   local work next backup service path details desired image_id pulled="" committed=0
   local have_reader=0 have_web=0 change_reader=0 change_web=0 first_reader=0 first_web=0
   local endpoint effective_key remote_url remote_key local_key bind listen_port old_remote old_port
-  local -A old_id=() old_run=() old_ref=() touched=() refs=() ids=()
+  local -A created_dirs=() old_id=() old_run=() old_ref=() touched=() refs=() ids=()
   local -a written=() files=()
   safe_workspace || { print_error "部署目录或文件不安全"; return 1; }
   if saved_reader; then
@@ -1561,8 +1581,14 @@ deploy_projects() (
   if [[ $action == remote && -n $remote_url ]]; then
     probe_pair "$remote_url" "$remote_key" apply >/dev/null || return 1
   fi
+  local dir
   for path in "${files[@]}"; do
-    mkdir -p "$STATE_DIR/${path%/*}" && chmod 700 "$STATE_DIR/${path%/*}" &&
+    dir=$STATE_DIR/${path%/*}
+    if [[ ! -e $dir ]]; then
+      mkdir -m 700 -- "$dir" || return 1
+      created_dirs[$dir]=$(stat -c '%d:%i' -- "$dir") || return 1
+    fi
+    [[ -d $dir && -O $dir && ! -L $dir ]] && chmod 700 "$dir" &&
       apply_file "$path" || return 1
   done
   if (( change_web )); then
@@ -1597,6 +1623,25 @@ deploy_projects() (
 
 deploy_reader() { deploy_projects reader "$@"; }
 
+
+# A record for a different component does not grant ownership of these paths.
+# Consult the saved record even after install_deployment has set proposed values.
+check_ingress_ownership() {
+  local component=$1 file
+  local -a unregistered=()
+  if [[ $component != reader ]] && ! has_saved_proxy; then
+    unregistered+=("$MIHOMO_CONF" "$MIHOMO_SERVICE")
+  fi
+  if [[ $component != ss ]] && ! saved_reader; then
+    unregistered+=("$CADDY_CONF" "$CADDY_SERVICE")
+  fi
+  for file in "${unregistered[@]}"; do
+    if [[ -e $file || -L $file ]]; then
+      print_error "发现未登记的配置或服务文件，请先备份并检查 $file"
+      return 1
+    fi
+  done
+}
 
 # Snapshot only the units this action owns. A second deployment must not
 # restart or replace the service belonging to the first deployment.
@@ -1649,6 +1694,7 @@ apply_ingress() (
     esac
     return $?
   fi
+  if [[ $operation == install ]]; then check_ingress_ownership "$component" || return 1; fi
   if [[ $operation == install && ( $component == reader || $component == vless ) ]] && saved_reader; then
     edit_caddy_port check || return 1
   fi
@@ -1787,6 +1833,8 @@ require_free_port() {
 install_deployment() {
   local requested=$1 reinstall=0 initial=0
   [[ -f $INFO_FILE ]] || initial=1
+  check_ingress_ownership "$requested" || return 1
+  if (( initial )) && [[ $requested != ss ]]; then check_fresh_projects || return 1; fi
   if [[ $requested == vless && ( -n $PROXY || -n $READER_PUBLIC_PORT ) && $PROXY != vless ]] ||
      [[ $requested != vless && $PROXY == vless ]]; then
     print_error "VLESS Reality 不能与 Shadowsocks 2022 或独立 Reader 同时安装"
@@ -2055,6 +2103,7 @@ update_webview() (
       print_error "发现未登记的部署文件，请先检查安装目录"
       return 1
     fi
+    check_fresh_projects || return 1
     mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR" || return 1
     install_deps || return 1
   fi

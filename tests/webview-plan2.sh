@@ -114,7 +114,7 @@ no_change() {
   if has 配置已变更 "$root/output" || has 'compose ' "$calls"; then fail 'formatting applied'; fi
   cmp "$STATE_DIR/reader.container" "$root/reader-identity"
   cmp "$STATE_DIR/webview.container" "$root/web-identity"
-  echo "PASS $entry page $page equivalent, Reader generation $(<"$STATE_DIR/reader.count"), WebView generation $(<"$STATE_DIR/webview.count"), no warning, zero restart/recreate"
+  echo "PASS $entry page $page equivalent, Reader generation $(<"$engine/reader.count"), WebView generation $(<"$engine/webview.count"), no warning, zero restart/recreate"
 }
 run_ok $'4\n6\n1\n2.0.0'
 printf '\n# local note\n' >>"$TOKEN_FILE"
